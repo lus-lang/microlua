@@ -291,6 +291,30 @@ static inline double GetDouble(MLuaValue v) {
 #define MLUA_INT_MIN ((I32)(-0x7FFFFFFF - 1))
 #endif
 
+/* Defined two's-complement modulo-2^32 arithmetic without signed overflow or
+ * implementation-defined conversion of the upper half of U32 to I32. */
+static inline I32 MLuaI32FromBits(U32 bits) {
+  return bits <= (U32)MLUA_INT_MAX
+             ? (I32)bits
+             : (I32)(MLUA_INT_MIN + (I32)(bits - 0x80000000U));
+}
+
+static inline I32 MLuaI32Add(I32 a, I32 b) {
+  return MLuaI32FromBits((U32)a + (U32)b);
+}
+
+static inline I32 MLuaI32Sub(I32 a, I32 b) {
+  return MLuaI32FromBits((U32)a - (U32)b);
+}
+
+static inline I32 MLuaI32Mul(I32 a, I32 b) {
+  return MLuaI32FromBits((U32)a * (U32)b);
+}
+
+static inline I32 MLuaI32Neg(I32 a) {
+  return MLuaI32FromBits(0U - (U32)a);
+}
+
 /* Largest/smallest integer that fits inline (without a heap box). On the
  * NaN-boxing path the inline int holds a full 32 bits, so this is the whole I32
  * range; on the 32-bit tagging path it holds 29 (3-bit tag), so wider values
@@ -573,6 +597,9 @@ double MLuaToNumber(MLuaValue v);
 
 /* Create heap number if needed */
 MLuaValue MLuaMakeNumber(MLuaState *L, double n);
+
+/* TRUE only for finite, integral doubles in the full I32 range. */
+Bool MLuaDoubleToI32Exact(double n, I32 *out);
 
 /* Create a floating-point value even when n has an integral value. */
 MLuaValue MLuaMakeFloat(MLuaState *L, double n);

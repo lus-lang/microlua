@@ -20,6 +20,35 @@ test.describe("string.format", function()
         local result = string.format("%s = %d", "answer", 42)
         test.expect(result).toBe("answer = 42")
     end)
+
+    test.it("does not truncate long strings or quoting", function()
+        local s = string.rep("ab\n\"", 700)
+        local plain = string.format("<%s>", s)
+        local quoted = string.format("%q", s)
+        test.expect(#plain).toBe(#s + 2)
+        test.expect(string.sub(plain, 2, #s + 1)).toBe(s)
+        test.expect(#quoted > #s).toBe(true)
+        test.expect(string.sub(quoted, 1, 1)).toBe("\"")
+        test.expect(string.sub(quoted, -1)).toBe("\"")
+    end)
+
+    test.it("accepts more than the old 32 argument cap", function()
+        local s = string.format(string.rep("%s", 40),
+            "x","x","x","x","x","x","x","x","x","x",
+            "x","x","x","x","x","x","x","x","x","x",
+            "x","x","x","x","x","x","x","x","x","x",
+            "x","x","x","x","x","x","x","x","x","x")
+        test.expect(s).toBe(string.rep("x", 40))
+    end)
+
+    test.it("honors widths and string precision beyond 4 KiB", function()
+        local padded = string.format("%5000s", "x")
+        local clipped = string.format("%.5000s", string.rep("y", 6000))
+        test.expect(#padded).toBe(5000)
+        test.expect(string.sub(padded, -1)).toBe("x")
+        test.expect(#clipped).toBe(5000)
+        test.expect(string.sub(clipped, -1)).toBe("y")
+    end)
 end)
 
 test.describe("string.find", function()
@@ -89,6 +118,14 @@ test.describe("string.pack/unpack", function()
         test.expect(rt("I", -2147483648)).toBe(-2147483648) -- 00 00 00 80
         test.expect(rt("I", 2147483647)).toBe(2147483647)   -- FF FF FF 7F
         test.expect(rt("i", -1)).toBe(-1)               -- FF FF FF FF
+    end)
+
+
+    test.it("packs output larger than the old 1 KiB buffer", function()
+        local source = string.rep("p", 1400)
+        local packed = string.pack("c1400", source)
+        test.expect(#packed).toBe(1400)
+        test.expect(packed).toBe(source)
     end)
 end)
 
@@ -244,6 +281,8 @@ test.describe("unicode awareness", function()
         test.expect(c).toBe(76)
         test.expect(d).toBe(117)
         test.expect(#dumped > 20000).toBe(true)
+        local restored = load(dumped)
+        test.expect(restored()).toBe(big)
     end)
 
     test.it("case mapping handles long strings", function()
@@ -252,6 +291,8 @@ test.describe("unicode awareness", function()
         test.expect(string.len(up)).toBe(1600)
         test.expect(string.sub(up, 1, 2)).toBe("AB")
         test.expect(string.sub(up, -2)).toBe("AB")
+        test.expect(string.lower(up)).toBe(big)
+        test.expect(string.reverse(string.reverse(big))).toBe(big)
     end)
 end)
 

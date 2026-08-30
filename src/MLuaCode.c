@@ -154,8 +154,13 @@ static Bool GrowCode(MLuaFuncState *fs) {
 Size MLuaEmitBytes(MLuaFuncState *fs, const U8 *bytes, Size count) {
   MLuaProto *p = fs->Proto;
   Size i;
+  Size needed;
 
-  while (p->CodeSize + count > fs->CodeCap) {
+  if (!MLuaSizeAdd(p->CodeSize, count, &needed) || needed > MLUA_IDX_MAX) {
+    fs->CodeOverflow = TRUE;
+    return 0;
+  }
+  while (needed > fs->CodeCap) {
     if (!GrowCode(fs)) {
       return 0; /* Error */
     }
@@ -230,13 +235,17 @@ Size MLuaCodePos(MLuaFuncState *fs) { return fs->Proto->CodeSize; }
 static Bool GrowConstants(MLuaFuncState *fs) {
   MLuaProto *p = fs->Proto;
   Size newCap;
+  Size bytes;
   MLuaValue *newK;
 
   if (fs->ConstantsCap > MLUA_IDX_MAX / 2) {
     return FALSE; /* callers report "too many constants in function" */
   }
   newCap = (fs->ConstantsCap == 0) ? 16 : (Size)fs->ConstantsCap * 2;
-  newK = (MLuaValue *)MLuaAlloc(fs->L, newCap * sizeof(MLuaValue));
+  if (!MLuaSizeMul(newCap, sizeof(MLuaValue), &bytes)) {
+    return FALSE;
+  }
+  newK = (MLuaValue *)MLuaAlloc(fs->L, bytes);
 
   if (!newK) {
     return FALSE;
@@ -440,7 +449,9 @@ void MLuaEmitLine(MLuaFuncState *fs, Size line) {
         return; /* map full; later lines degrade like an alloc failure */
       }
       newCap = (fs->LineMapCap == 0) ? 8 : (Size)fs->LineMapCap * 2;
-      newBytes = newCap * sizeof(p->LineMap[0]);
+      if (!MLuaSizeMul(newCap, sizeof(p->LineMap[0]), &newBytes)) {
+        return;
+      }
       void *newMap = MLuaAlloc(fs->L, newBytes);
       if (!newMap) {
         return; /* Allocation failed, skip line info */

@@ -104,6 +104,29 @@ Size MLuaDoubleToStr(double d, char *buf, int prec) {
   if (prec > 32)
     prec = 32;
 
+  /* Converting a finite double outside I64's range to I64 is undefined C.
+   * Use a compact scientific representation for that range instead. */
+  if (d >= 9223372036854775808.0) {
+    int exponent = 0;
+    Size mantissaLen;
+    char expBuf[32];
+    Size expLen;
+    while (d >= 10.0) {
+      d /= 10.0;
+      exponent++;
+    }
+    mantissaLen = MLuaDoubleToStr(d, buf + (neg ? 1 : 0), prec);
+    if (neg) {
+      buf[0] = '-';
+      mantissaLen++;
+    }
+    buf[mantissaLen++] = 'e';
+    buf[mantissaLen++] = '+';
+    expLen = MLuaIntToStr((MLuaFmtInt)exponent, expBuf);
+    MemCpy(buf + mantissaLen, expBuf, expLen + 1);
+    return mantissaLen + expLen;
+  }
+
   /* Split into integer and fractional parts */
   intPart = (I64)d;
   fracPart = d - (double)intPart;
@@ -366,13 +389,34 @@ Size MLuaValueToStr(MLuaState *L, MLuaValue v, char *buf, Size bufLen) {
 /* String to Number                                                           */
 /* ========================================================================== */
 
+static double ScaleNumber(double value, double base, U32 exponent,
+                          Bool divide) {
+  double factor = base;
+  if (value == 0.0) {
+    return value;
+  }
+  while (exponent != 0) {
+    if (exponent & 1U) {
+      value = divide ? value / factor : value * factor;
+    }
+    exponent >>= 1;
+    if (exponent != 0) {
+      factor *= factor;
+    }
+  }
+  return value;
+}
+
 Bool MLuaStrToNumber(const char *s, Size len, double *out) {
+  if (!s || !out) {
+    return FALSE;
+  }
   const char *p = s;
   const char *end = s + len;
   double result = 0;
   double frac = 0.1;
   int expSign = 1;
-  int exp = 0;
+  U32 exp = 0;
   Bool neg = FALSE;
   Bool hasDot = FALSE;
   Bool hasDigit = FALSE;
@@ -431,27 +475,21 @@ Bool MLuaStrToNumber(const char *s, Size len, double *out) {
       if (p < end && *p == '-') {
         expSign = -1;
         p++;
-      } else if (p < end && *p == '+')
+      } else if (p < end && *p == '+') {
         p++;
-
-        while (p < end && *p >= '0' && *p <= '9') {
-          if (exp < 1024) {
-            exp = exp * 10 + (*p - '0');
-            if (exp > 1024)
-              exp = 1024;
-          }
-          p++;
-        }
-      exp *= expSign;
-
-      /* Apply binary exponent */
-      if (exp > 0) {
-        while (exp-- > 0)
-          result *= 2.0;
-      } else {
-        while (exp++ < 0)
-          result /= 2.0;
       }
+
+      while (p < end && *p >= '0' && *p <= '9') {
+        if (exp < 4096U) {
+          U32 digit = (U32)(*p - '0');
+          exp = exp > (4096U - digit) / 10U
+                    ? 4096U
+                    : exp * 10U + digit;
+        }
+        p++;
+      }
+      /* Apply binary exponent */
+      result = ScaleNumber(result, 2.0, exp, expSign < 0);
     }
   } else {
     /* Decimal number */
@@ -483,23 +521,16 @@ Bool MLuaStrToNumber(const char *s, Size len, double *out) {
         p++;
 
       while (p < end && *p >= '0' && *p <= '9') {
-        if (exp < 308) {
-          exp = exp * 10 + (*p - '0');
-          if (exp > 308)
-            exp = 308;
+        if (exp < 4096U) {
+          U32 digit = (U32)(*p - '0');
+          exp = exp > (4096U - digit) / 10U
+                    ? 4096U
+                    : exp * 10U + digit;
         }
         p++;
       }
-      exp *= expSign;
-
       /* Apply decimal exponent */
-      if (exp > 0) {
-        while (exp-- > 0)
-          result *= 10.0;
-      } else {
-        while (exp++ < 0)
-          result /= 10.0;
-      }
+      result = ScaleNumber(result, 10.0, exp, expSign < 0);
     }
   }
 
@@ -520,9 +551,13 @@ Bool MLuaStrToNumber(const char *s, Size len, double *out) {
 /* ========================================================================== */
 
 Bool MLuaStrToInt(const char *s, Size len, int base, I64 *out) {
+  if (!s || !out) {
+    return FALSE;
+  }
   const char *p = s;
   const char *end = s + len;
-  I64 result = 0;
+  U64 result = 0;
+  U64 limit;
   Bool neg = FALSE;
 
   /* Skip whitespace */
@@ -557,6 +592,12 @@ Bool MLuaStrToInt(const char *s, Size len, int base, I64 *out) {
     }
   }
 
+  if (base < 2 || base > 36) {
+    return FALSE;
+  }
+  limit = neg ? ((U64)9223372036854775807ULL + 1ULL)
+              : (U64)9223372036854775807ULL;
+
   /* Parse digits */
   Bool hasDigit = FALSE;
   while (p < end) {
@@ -575,7 +616,10 @@ Bool MLuaStrToInt(const char *s, Size len, int base, I64 *out) {
     if (digit >= base)
       break;
 
-    result = result * base + digit;
+    if (result > (limit - (U64)digit) / (U64)base) {
+      return FALSE;
+    }
+    result = result * (U64)base + (U64)digit;
     hasDigit = TRUE;
     p++;
   }
@@ -587,7 +631,11 @@ Bool MLuaStrToInt(const char *s, Size len, int base, I64 *out) {
   if (!hasDigit || p != end)
     return FALSE;
 
-  *out = neg ? -result : result;
+  if (neg && result == ((U64)9223372036854775807ULL + 1ULL)) {
+    *out = (-9223372036854775807LL - 1LL);
+  } else {
+    *out = neg ? -(I64)result : (I64)result;
+  }
   return TRUE;
 }
 
@@ -622,209 +670,244 @@ static Size FmtUnsigned(MLuaFmtUint n, char *buf, Size bufLen, int base, Bool up
   return len;
 }
 
+typedef struct {
+  char *Buf;
+  Size Cap;
+  Size Len;
+  Bool Overflow;
+} FormatOut;
+
+static void FormatByte(FormatOut *out, char c) {
+  if (out->Len == (Size)-1) {
+    out->Overflow = TRUE;
+    return;
+  }
+  if (out->Buf && out->Cap > 0 && out->Len < out->Cap - 1) {
+    out->Buf[out->Len] = c;
+  }
+  out->Len++;
+}
+
+static void FormatBytes(FormatOut *out, const char *s, Size len) {
+  Size i;
+  for (i = 0; i < len && !out->Overflow; i++) FormatByte(out, s[i]);
+}
+
+static void FormatRepeat(FormatOut *out, char c, Size count) {
+  Size next;
+  Size writable = 0;
+  if (!MLuaSizeAdd(out->Len, count, &next)) {
+    out->Overflow = TRUE;
+    return;
+  }
+  if (out->Buf && out->Cap > 0 && out->Len < out->Cap - 1) {
+    writable = out->Cap - 1 - out->Len;
+    if (writable > count) writable = count;
+    MemSet(out->Buf + out->Len, c, writable);
+  }
+  out->Len = next;
+}
+
+static Bool FormatSignedValue(MLuaValue value, I32 *out) {
+  double number;
+  if (IsInt(value)) {
+    *out = MLuaGetIntVal(value);
+    return TRUE;
+  }
+  number = MLuaToNumber(value);
+  if (MathIsNan(number) || MathIsInf(number) || number < -2147483648.0 ||
+      number > 2147483647.0) {
+    return FALSE;
+  }
+  *out = (I32)number;
+  return TRUE;
+}
+
+static Bool FormatUnsignedValue(MLuaValue value, U32 *out) {
+  double number;
+  if (IsInt(value)) {
+    *out = (U32)MLuaGetIntVal(value);
+    return TRUE;
+  }
+  number = MLuaToNumber(value);
+  if (MathIsNan(number) || MathIsInf(number) || number < 0.0 ||
+      number > 4294967295.0) {
+    return FALSE;
+  }
+  *out = (U32)number;
+  return TRUE;
+}
+
 Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
                 int nargs, char *buf, Size bufLen) {
-  Size out = 0;
+  FormatOut out = {buf, bufLen, 0, FALSE};
   Size i = 0;
   int argIdx = 0;
 
-  while (i < fmtLen && out < bufLen - 1) {
-    if (fmt[i] == '%' && i + 1 < fmtLen) {
-      char spec = fmt[i + 1];
-      int width = 0;
-      int prec = -1;
+  if ((!fmt && fmtLen != 0) || nargs < 0 || (nargs > 0 && !args)) {
+    if (L) L->ErrorMsg = "invalid format input";
+    return (Size)-1;
+  }
+  if (!fmt) fmt = "";
+
+  while (i < fmtLen && !out.Overflow) {
+    if (fmt[i] != '%' || i + 1 >= fmtLen) {
+      FormatByte(&out, fmt[i++]);
+      continue;
+    }
+    {
+      Size width = 0;
+      Size prec = 0;
+      Bool hasPrec = FALSE;
       Bool leftAlign = FALSE;
       Bool zeroPad = FALSE;
+      char spec;
+      char tmp[128];
+      const char *piece = tmp;
+      const char *quoted = NULL;
+      Size pieceLen = 0;
+      Size quotedLen = 0;
       Size j;
+      Size pad;
 
       i++;
-
-      /* Parse flags */
       while (i < fmtLen) {
-        if (fmt[i] == '-') {
-          leftAlign = TRUE;
-          i++;
-        } else if (fmt[i] == '0') {
-          zeroPad = TRUE;
-          i++;
-        } else if (fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#') {
-          i++;
-        } else
-          break;
+        if (fmt[i] == '-') { leftAlign = TRUE; i++; }
+        else if (fmt[i] == '0') { zeroPad = TRUE; i++; }
+        else if (fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#') i++;
+        else break;
       }
-
-      /* Parse width */
       while (i < fmtLen && fmt[i] >= '0' && fmt[i] <= '9') {
-        if (width < 4096) {
-          width = width * 10 + (fmt[i] - '0');
-          if (width > 4096)
-            width = 4096;
+        Size scaled;
+        if (!MLuaSizeMul(width, 10, &scaled) ||
+            !MLuaSizeAdd(scaled, (Size)(fmt[i] - '0'), &width)) {
+          out.Overflow = TRUE;
+          break;
         }
         i++;
       }
-
-      /* Parse precision */
+      if (out.Overflow) break;
       if (i < fmtLen && fmt[i] == '.') {
-        prec = 0;
+        hasPrec = TRUE;
         i++;
         while (i < fmtLen && fmt[i] >= '0' && fmt[i] <= '9') {
-          if (prec < 4096) {
-            prec = prec * 10 + (fmt[i] - '0');
-            if (prec > 4096)
-              prec = 4096;
+          Size scaled;
+          if (!MLuaSizeMul(prec, 10, &scaled) ||
+              !MLuaSizeAdd(scaled, (Size)(fmt[i] - '0'), &prec)) {
+            out.Overflow = TRUE;
+            break;
           }
           i++;
         }
       }
-
-      if (i >= fmtLen)
-        break;
+      if (out.Overflow) break;
+      if (i >= fmtLen) break;
       spec = fmt[i++];
 
-      char tmp[128];
-      Size tmpLen = 0;
-
       switch (spec) {
-      case '%':
-        tmp[0] = '%';
-        tmpLen = 1;
-        break;
-
-      case 's': {
+      case '%': tmp[0] = '%'; pieceLen = 1; break;
+      case 's':
         if (argIdx < nargs) {
           MLuaValue v = args[argIdx++];
-          const char *s = MLuaStringData(v);
-          Size slen = s ? MLuaStringLen(v) : 0;
-          if (prec >= 0 && (Size)prec < slen)
-            slen = (Size)prec;
-          for (j = 0; j < slen && tmpLen < sizeof(tmp) - 1; j++) {
-            tmp[tmpLen++] = s[j];
+          piece = MLuaStringData(v);
+          pieceLen = piece ? MLuaStringLen(v) : 0;
+          if (hasPrec && prec < pieceLen) pieceLen = prec;
+        }
+        break;
+      case 'd': case 'i':
+        if (argIdx < nargs) {
+          MLuaValue v = args[argIdx++];
+          I32 n;
+          if (!FormatSignedValue(v, &n)) {
+            if (L) L->ErrorMsg = "number out of range";
+            return (Size)-1;
           }
+          pieceLen = MLuaIntToStr(n, tmp);
         }
         break;
-      }
-
-      case 'd':
-      case 'i': {
+      case 'u': case 'x': case 'X': case 'o':
         if (argIdx < nargs) {
           MLuaValue v = args[argIdx++];
-          MLuaFmtInt n =
-              IsInt(v) ? MLuaGetIntVal(v) : (MLuaFmtInt)MLuaToNumber(v);
-          tmpLen = MLuaIntToStr(n, tmp);
+          U32 n;
+          if (!FormatUnsignedValue(v, &n)) {
+            if (L) L->ErrorMsg = "number out of range";
+            return (Size)-1;
+          }
+          int base = spec == 'o' ? 8 : ((spec == 'x' || spec == 'X') ? 16 : 10);
+          pieceLen = FmtUnsigned(n, tmp, sizeof(tmp), base, spec == 'X');
         }
         break;
-      }
-
-      case 'u': {
+      case 'f': case 'e': case 'E': case 'g': case 'G':
         if (argIdx < nargs) {
           MLuaValue v = args[argIdx++];
-          MLuaFmtUint n = IsInt(v) ? (MLuaFmtUint)(U32)MLuaGetIntVal(v)
-                                    : (MLuaFmtUint)MLuaToNumber(v);
-          tmpLen = FmtUnsigned(n, tmp, sizeof(tmp), 10, FALSE);
+          pieceLen = MLuaDoubleToStr(MLuaToNumber(v), tmp,
+                                     !hasPrec ? 6 : (prec > 32 ? 32 : (int)prec));
         }
         break;
-      }
-
-      case 'x':
-      case 'X': {
+      case 'c':
         if (argIdx < nargs) {
           MLuaValue v = args[argIdx++];
-          MLuaFmtUint n = IsInt(v) ? (MLuaFmtUint)(U32)MLuaGetIntVal(v)
-                                    : (MLuaFmtUint)MLuaToNumber(v);
-          tmpLen = FmtUnsigned(n, tmp, sizeof(tmp), 16, spec == 'X');
+          I32 n;
+          if (!FormatSignedValue(v, &n)) {
+            if (L) L->ErrorMsg = "number out of range";
+            return (Size)-1;
+          }
+          tmp[0] = (char)n;
+          pieceLen = 1;
         }
         break;
-      }
-
-      case 'o': {
+      case 'q':
         if (argIdx < nargs) {
           MLuaValue v = args[argIdx++];
-          MLuaFmtUint n = IsInt(v) ? (MLuaFmtUint)(U32)MLuaGetIntVal(v)
-                                    : (MLuaFmtUint)MLuaToNumber(v);
-          tmpLen = FmtUnsigned(n, tmp, sizeof(tmp), 8, FALSE);
-        }
-        break;
-      }
-
-      case 'f':
-      case 'e':
-      case 'E':
-      case 'g':
-      case 'G': {
-        if (argIdx < nargs) {
-          MLuaValue v = args[argIdx++];
-          double d = MLuaToNumber(v);
-          if (prec < 0)
-            prec = 6;
-          tmpLen = MLuaDoubleToStr(d, tmp, prec);
-        }
-        break;
-      }
-
-      case 'c': {
-        if (argIdx < nargs) {
-          MLuaValue v = args[argIdx++];
-          I32 c = IsInt(v) ? MLuaGetIntVal(v) : (I32)MLuaToNumber(v);
-          tmp[0] = (char)c;
-          tmpLen = 1;
-        }
-        break;
-      }
-
-      case 'q': {
-        /* Quoted string */
-        if (argIdx < nargs) {
-          MLuaValue v = args[argIdx++];
-          const char *s = MLuaStringData(v);
-          Size slen = s ? MLuaStringLen(v) : 0;
-          tmp[tmpLen++] = '"';
-          for (j = 0; j < slen && tmpLen < sizeof(tmp) - 2; j++) {
-            char c = s[j];
-            if (c == '"' || c == '\\' || c == '\n') {
-              tmp[tmpLen++] = '\\';
-              if (c == '\n')
-                c = 'n';
+          quoted = MLuaStringData(v);
+          quotedLen = quoted ? MLuaStringLen(v) : 0;
+          pieceLen = 2;
+          for (j = 0; j < quotedLen; j++) {
+            if (!MLuaSizeAdd(pieceLen,
+                             (quoted[j] == '"' || quoted[j] == '\\' ||
+                              quoted[j] == '\n') ? 2 : 1,
+                             &pieceLen)) {
+              out.Overflow = TRUE;
+              break;
             }
-            tmp[tmpLen++] = c;
           }
-          tmp[tmpLen++] = '"';
         }
         break;
+      default: tmp[0] = spec; pieceLen = 1; break;
       }
 
-      default:
-        tmp[0] = spec;
-        tmpLen = 1;
-        break;
-      }
+      pad = width > pieceLen ? width - pieceLen : 0;
+      if (!leftAlign)
+        FormatRepeat(&out, zeroPad ? '0' : ' ', pad);
 
-      /* Apply width padding */
-      if (width > 0 && (Size)width > tmpLen) {
-        Size pad = (Size)width - tmpLen;
-        char padChar = zeroPad ? '0' : ' ';
-
-        if (leftAlign) {
-          for (j = 0; j < tmpLen && out < bufLen - 1; j++)
-            buf[out++] = tmp[j];
-          for (j = 0; j < pad && out < bufLen - 1; j++)
-            buf[out++] = ' ';
-        } else {
-          for (j = 0; j < pad && out < bufLen - 1; j++)
-            buf[out++] = padChar;
-          for (j = 0; j < tmpLen && out < bufLen - 1; j++)
-            buf[out++] = tmp[j];
+      if (spec == 'q' && quoted) {
+        FormatByte(&out, '"');
+        for (j = 0; j < quotedLen; j++) {
+          char c = quoted[j];
+          if (c == '"' || c == '\\' || c == '\n') {
+            FormatByte(&out, '\\');
+            if (c == '\n') c = 'n';
+          }
+          FormatByte(&out, c);
         }
+        FormatByte(&out, '"');
       } else {
-        for (j = 0; j < tmpLen && out < bufLen - 1; j++)
-          buf[out++] = tmp[j];
+        FormatBytes(&out, piece, pieceLen);
       }
-    } else {
-      buf[out++] = fmt[i++];
+      if (leftAlign)
+        FormatRepeat(&out, ' ', pad);
     }
   }
 
-  buf[out] = '\0';
-  return out;
+  if (buf && bufLen > 0) {
+    Size end = out.Len < bufLen ? out.Len : bufLen - 1;
+    buf[end] = '\0';
+  }
+  if (out.Overflow) {
+    if (L) L->ErrorMsg = "format too large";
+    return (Size)-1;
+  }
+  return out.Len;
 }
 
 /* ========================================================================== */

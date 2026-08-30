@@ -10,17 +10,20 @@
 /* Closure Creation                                                           */
 /* ========================================================================== */
 
-MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto, U8 numUpvalues) {
+MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto,
+                            Size numUpvalues) {
   Size size;
   MLuaGCHeader *header;
   MLuaClosure *cl;
-  int i;
+  Size i;
 
-  if ((Size)numUpvalues > ((Size)-1 - sizeof(MLuaClosure)) /
-                                sizeof(MLuaUpvalue *)) {
+  Size upvalueBytes;
+  if (numUpvalues > 255 ||
+      !MLuaSizeMul(numUpvalues, sizeof(MLuaUpvalue *), &upvalueBytes) ||
+      !MLuaSizeAdd(sizeof(MLuaClosure), upvalueBytes, &size) ||
+      size < sizeof(MLuaGCHeader)) {
     return NULL;
   }
-  size = sizeof(MLuaClosure) + (Size)numUpvalues * sizeof(MLuaUpvalue *);
   header = MLuaAllocObject(L, OBJTYPE_FUNCTION,
                            size - sizeof(MLuaGCHeader));
 
@@ -30,7 +33,7 @@ MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto, U8 numUpvalues) {
 
   cl = MLUA_CLOSURE(header);
   cl->Proto = proto;
-  cl->NumUpvalues = numUpvalues;
+  cl->NumUpvalues = (U8)numUpvalues;
 
   /* Initialize upvalue pointers to NULL */
   for (i = 0; i < numUpvalues; i++) {
@@ -43,15 +46,16 @@ MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto, U8 numUpvalues) {
 MLuaCClosure *MLuaCClosureNew(MLuaState *L, MLuaCFunction func,
                               U8 numUpvalues) {
   Size size;
+  Size upvalueBytes;
   MLuaGCHeader *header;
   MLuaCClosure *cc;
   int i;
 
-  if ((Size)numUpvalues > ((Size)-1 - sizeof(MLuaCClosure)) /
-                                sizeof(MLuaValue)) {
+  if (!MLuaSizeMul((Size)numUpvalues, sizeof(MLuaValue), &upvalueBytes) ||
+      !MLuaSizeAdd(sizeof(MLuaCClosure), upvalueBytes, &size) ||
+      size < sizeof(MLuaGCHeader)) {
     return NULL;
   }
-  size = sizeof(MLuaCClosure) + (Size)numUpvalues * sizeof(MLuaValue);
   header = MLuaAllocObject(L, OBJTYPE_FUNCTION,
                            size - sizeof(MLuaGCHeader));
 

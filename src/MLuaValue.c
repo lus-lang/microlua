@@ -264,9 +264,9 @@ MLuaValue MLuaMakeNumber(MLuaState *L, double n) {
 
   /* Try to represent as an integer first (inline, or boxed on the 32-bit path
    * when the value is integral but outside the inline range). */
-  if (n == (double)(I32)n) {
-    I32 i = (I32)n;
-    if (i >= MLUA_INT_MIN && i <= MLUA_INT_MAX) {
+  {
+    I32 i;
+    if (MLuaDoubleToI32Exact(n, &i)) {
       return MLuaMakeInt(L, i);
     }
   }
@@ -295,6 +295,20 @@ MLuaValue MLuaMakeNumber(MLuaState *L, double n) {
     return MakePtr(num);
   }
 #endif
+}
+
+Bool MLuaDoubleToI32Exact(double n, I32 *out) {
+  I32 i;
+  if (!out || MathIsNan(n) || MathIsInf(n) || n < -2147483648.0 ||
+      n > 2147483647.0) {
+    return FALSE;
+  }
+  i = (I32)n;
+  if (n != (double)i) {
+    return FALSE;
+  }
+  *out = i;
+  return TRUE;
 }
 
 MLuaValue MLuaMakeFloat(MLuaState *L, double n) {

@@ -36,11 +36,10 @@
 #define MLUA_PROFILE_OPS 0
 #endif
 
-/* C-stack buffer ceilings for the assembly paths of print and
- * string.format (and format's argument capture). The defaults suit hosted
- * and multi-KB-stack targets; ports with tiny C stacks (a 6502's 256-byte
- * hardware stack, small 8086 memory models) lower them - output beyond
- * the ceiling truncates, which is the pre-existing behavior at 4096. */
+/* C-stack buffer ceiling for print. The format macros remain public for
+ * source compatibility with existing port headers, but Lua-visible
+ * string.format now measures and builds exact-size output and does not use
+ * either limit. */
 #ifndef MLUA_PRINT_BUF_SIZE
 #define MLUA_PRINT_BUF_SIZE 4096
 #endif
@@ -49,6 +48,22 @@
 #endif
 #ifndef MLUA_FORMAT_MAX_ARGS
 #define MLUA_FORMAT_MAX_ARGS 32
+#endif
+
+/* Native-stack and work bounds for code-origin inputs.  The bytecode loader
+ * follows the source parser's nesting limit by default so a precompiled chunk
+ * cannot consume more C stack than the source form it replaces. */
+#ifndef MLUA_PARSE_MAX_DEPTH
+#define MLUA_PARSE_MAX_DEPTH 256
+#endif
+#ifndef MLUA_UNDUMP_MAX_DEPTH
+#define MLUA_UNDUMP_MAX_DEPTH MLUA_PARSE_MAX_DEPTH
+#endif
+#ifndef MLUA_PATTERN_MAX_DEPTH
+#define MLUA_PATTERN_MAX_DEPTH MLUA_PARSE_MAX_DEPTH
+#endif
+#ifndef MLUA_PATTERN_MAX_STEPS
+#define MLUA_PATTERN_MAX_STEPS 1000000U
 #endif
 
 /* Parse-time integer constant folding (60*60*24, -5, ...). Pure emitter

@@ -83,6 +83,24 @@ def main(argv):
             "number",
         ),
         (
+            "very_long_exponent_bounded",
+            'local x = tonumber("1e" .. string.rep("9", 200000)); print(type(x))',
+            None,
+            "number",
+        ),
+        (
+            "pattern_whole_operation_budget",
+            'local p=string.rep("a?",30).."b"; local ok,msg=pcall(function() return string.match(string.rep("a",30),p) end); print(ok,msg)',
+            None,
+            "false\tpattern too complex",
+        ),
+        (
+            "pattern_recursion_bound",
+            'local p=string.rep("a?",300); local ok,msg=pcall(function() return string.match(string.rep("a",300),p) end); print(ok,msg)',
+            None,
+            "false\tpattern too complex",
+        ),
+        (
             "sort_comparator_gc",
             'local t={"delta","charlie","bravo","alpha"}; table.sort(t, function(a,b) local s=""; for i=1,200 do s=s.."xxxxxxxx" end; return a < b end); print(t[1], t[4])',
             ["--memory-limit", "65536"],

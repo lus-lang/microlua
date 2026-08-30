@@ -196,6 +196,23 @@ static void SetError(MLuaLexer *lex, const char *msg) {
   lex->Token.Type = TK_ERROR;
 }
 
+static double ScaleDecimal(double value, U32 exponent, Bool divide) {
+  double factor = 10.0;
+  if (value == 0.0) {
+    return value;
+  }
+  while (exponent != 0) {
+    if (exponent & 1U) {
+      value = divide ? value / factor : value * factor;
+    }
+    exponent >>= 1;
+    if (exponent != 0) {
+      factor *= factor;
+    }
+  }
+  return value;
+}
+
 /* ========================================================================== */
 /* Token Scanning                                                             */
 /* ========================================================================== */
@@ -277,7 +294,7 @@ static void ScanNumber(MLuaLexer *lex) {
     } else {
       double frac = 0.0;
       double fracMult = 0.1;
-      int exp = 0;
+      U32 exp = 0;
       int expSign = 1;
       Bool inFrac = FALSE;
       Bool inExp = FALSE;
@@ -294,7 +311,12 @@ static void ScanNumber(MLuaLexer *lex) {
           expSign = -1;
         } else if (IsDigit(c)) {
           if (inExp) {
-            exp = exp * 10 + (c - '0');
+            if (exp < 4096U) {
+              U32 digit = (U32)(c - '0');
+              exp = exp > (4096U - digit) / 10U
+                        ? 4096U
+                        : exp * 10U + digit;
+            }
           } else if (inFrac) {
             frac += (c - '0') * fracMult;
             fracMult *= 0.1;
@@ -308,16 +330,7 @@ static void ScanNumber(MLuaLexer *lex) {
 
       /* Apply exponent */
       if (inExp) {
-        int i;
-        double mult = 1.0;
-        for (i = 0; i < exp; i++) {
-          mult *= 10.0;
-        }
-        if (expSign > 0) {
-          value *= mult;
-        } else {
-          value /= mult;
-        }
+        value = ScaleDecimal(value, exp, expSign < 0);
       }
     }
 

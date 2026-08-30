@@ -38,6 +38,11 @@ static int TestsFailed = 0;
 #define TEST_HEAP_SIZE (256 * 1024)
 static U8 TestHeap[TEST_HEAP_SIZE] MLUA_ALIGNAS(MLUA_ALIGNMENT);
 
+static int BadCResultCount(MLuaState *L) {
+  UNUSED(L);
+  return 2; /* claims two values without pushing either */
+}
+
 /* ========================================================================== */
 /* VM Stack Tests                                                             */
 /* ========================================================================== */
@@ -108,6 +113,31 @@ TEST(ArithNeg) {
   ASSERT_EQ(GetInt(result), -42);
 }
 
+TEST(ArithWrapsDefined) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaValue result;
+  result = MLuaArith(L, OP_ADD, MLuaMakeInt(L, 2147483647), MakeInt(1));
+  ASSERT_EQ(MLuaGetIntVal(result), (-2147483647 - 1));
+  result =
+      MLuaArith(L, OP_SUB, MLuaMakeInt(L, (-2147483647 - 1)), MakeInt(1));
+  ASSERT_EQ(MLuaGetIntVal(result), 2147483647);
+  result = MLuaArith(L, OP_MUL, MLuaMakeInt(L, 0x40000000), MakeInt(4));
+  ASSERT_EQ(MLuaGetIntVal(result), 0);
+  result = MLuaArith(L, OP_UNM, MLuaMakeInt(L, (-2147483647 - 1)),
+                     MLUA_NIL);
+  ASSERT_EQ(MLuaGetIntVal(result), (-2147483647 - 1));
+}
+
+TEST(NumberSpecialsStayFloats) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaValue huge = MLuaMakeNumber(L, 1e300);
+  MLuaValue nan = MLuaMakeNumber(L, MathHuge - MathHuge);
+  ASSERT(MLuaIsNumber(huge));
+  ASSERT(!IsInt(huge));
+  ASSERT(MLuaIsNumber(nan));
+  ASSERT(!IsInt(nan));
+}
+
 /* ========================================================================== */
 /* Comparison Tests                                                           */
 /* ========================================================================== */
@@ -152,6 +182,47 @@ TEST(DoStringSimple) {
   ASSERT_EQ(status, MLUA_OK);
 }
 
+TEST(NativeCountsRejectedBeforeMutation) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  Size top;
+
+  MLuaPush(L, MLUA_NIL);
+  top = L->EvalTop;
+  ASSERT_EQ(MLuaCall(L, -1, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(MLuaCall(L, 0, MLUA_MULTRET - 1), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(MLuaCall(L, 2147483647, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(MLuaExecute(L, NULL, -1, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, top);
+}
+
+TEST(ProtectedCallCleanup) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaPush(L, MLUA_NIL);
+  ASSERT_EQ(MLuaPCall(L, 0, 0, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, 1);
+  ASSERT(IsAnyString(MLuaGetStack(L, 1)));
+  ASSERT_EQ(MLuaPCall(L, -1, 0, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, 1);
+}
+
+TEST(NullInputBuffersRejected) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, NULL, 1, "null"), MLUA_ERRRUN);
+  ASSERT_EQ(MLuaDoBytecode(L, NULL, 1, "null"), MLUA_ERRRUN);
+  ASSERT_EQ(MLuaLoadBuffer(L, NULL, 1, "null"), MLUA_ERRRUN);
+  ASSERT_EQ(MLuaDoBuffer(L, NULL, 1, "null"), MLUA_ERRRUN);
+}
+
+TEST(CResultCountValidated) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaPush(L, MLuaRegisterCFunc(L, BadCResultCount));
+  ASSERT_EQ(MLuaCall(L, 0, 0), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, 0);
+}
+
 /* ========================================================================== */
 /* Main                                                                       */
 /* ========================================================================== */
@@ -169,6 +240,8 @@ int main(void) {
   RUN_TEST(ArithSub);
   RUN_TEST(ArithMul);
   RUN_TEST(ArithNeg);
+  RUN_TEST(ArithWrapsDefined);
+  RUN_TEST(NumberSpecialsStayFloats);
 
   printf("\nComparison:\n");
   RUN_TEST(CompareEq);
@@ -178,6 +251,10 @@ int main(void) {
   printf("\nExecution:\n");
   RUN_TEST(DoStringReturn);
   RUN_TEST(DoStringSimple);
+  RUN_TEST(NativeCountsRejectedBeforeMutation);
+  RUN_TEST(ProtectedCallCleanup);
+  RUN_TEST(NullInputBuffersRejected);
+  RUN_TEST(CResultCountValidated);
 
   printf("\n=================\n");
   printf("Results: %d passed, %d failed\n", TestsPassed, TestsFailed);

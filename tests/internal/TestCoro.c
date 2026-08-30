@@ -101,6 +101,48 @@ TEST(Coro_ResumeNonThread) {
   ASSERT_EQ(nres, 0);
 }
 
+TEST(Coro_InvalidNativeCounts) {
+  MLuaState *L = NewState();
+  const char *src = "co = coroutine.create(function() return 1 end)";
+  Size nres = 99;
+  MLuaValue co;
+  Size top;
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaDoString(L, src, StrLen(src), "t"), MLUA_OK);
+  co = MLuaGetGlobal(L, "co");
+  top = L->EvalTop;
+  ASSERT_EQ(MLuaThreadResume(L, co, NULL, -1, &nres), MLUA_ERRRUN);
+  ASSERT_EQ(nres, 0);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(MLuaThreadResume(L, co, NULL, 1, &nres), MLUA_ERRRUN);
+  ASSERT_EQ(nres, 0);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(MLuaThreadResume(L, co, NULL, 0, NULL), MLUA_ERRRUN);
+  ASSERT_EQ(L->EvalTop, top);
+}
+
+TEST(Coro_ResultCapacityIsAtomic) {
+  MLuaState *L = NewState();
+  Size nres = 99;
+  MLuaValue co;
+  Size top;
+  Size cap;
+  Size oldResults;
+  const char *src = "co = coroutine.create(function() return 1, 2 end)";
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaDoString(L, src, StrLen(src), "t"), MLUA_OK);
+  co = MLuaGetGlobal(L, "co");
+  top = L->EvalTop;
+  cap = L->EvalStackSize;
+  oldResults = L->LastCallResults;
+  L->EvalStackSize = top; /* no room for either returned value */
+  ASSERT_EQ(MLuaThreadResume(L, co, NULL, 0, &nres), MLUA_ERRRUN);
+  ASSERT_EQ(nres, 0);
+  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(L->LastCallResults, oldResults);
+  L->EvalStackSize = cap;
+}
+
 TEST(Coro_StatusTransitions) {
   MLuaState *L = NewState();
   const char *src = "co = coroutine.create(function()\n"
@@ -424,6 +466,8 @@ int main(void) {
 
   RUN_TEST(Coro_YieldOutsideCoroutine);
   RUN_TEST(Coro_ResumeNonThread);
+  RUN_TEST(Coro_InvalidNativeCounts);
+  RUN_TEST(Coro_ResultCapacityIsAtomic);
   RUN_TEST(Coro_StatusTransitions);
   RUN_TEST(VM_FrameOverflow);
   RUN_TEST(GC_StringChurnReclaimed);

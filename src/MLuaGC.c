@@ -354,6 +354,22 @@ static void MarkRoots(MLuaState *L) {
   }
 }
 
+static void SweepWeakStringEntries(MLuaState *L) {
+  Size i;
+  if (!L->StringTable) {
+    return;
+  }
+  for (i = 0; i < L->StringTableCap; i++) {
+    MLuaValue value = L->StringTable[i];
+    if (IsPtr(value)) {
+      MLuaGCHeader *obj = (MLuaGCHeader *)GetPtr(value);
+      if (!(obj->Flags & GCFLAG_ROM) && !MLuaGCIsMarked(obj)) {
+        L->StringTable[i] = MLUA_FALSE;
+      }
+    }
+  }
+}
+
 /* ========================================================================== */
 /* Compute Addresses Phase                                                    */
 /* ========================================================================== */
@@ -866,8 +882,20 @@ void MLuaGCCollect(MLuaState *L) {
     return;
   }
 
-  /* Vector mode has no walkable heap: nothing to compact */
+  /* Vector mode shares the graph mark but does not move objects. Weak string
+   * entries are tombstoned before dead blocks are returned to the allocator. */
   if (L->AllocFunc) {
+    L->GCCycleCount++;
+    L->GCPhase = GC_PHASE_MARK;
+    MarkRoots(L);
+    DrainGrayList(L);
+    SweepWeakStringEntries(L);
+    L->GCPhase = GC_PHASE_COMPACT;
+    MLuaVectorSweep(L);
+    L->GCPhase = GC_PHASE_IDLE;
+    (void)MLuaStringTableShrink(L);
+    L->GCThreshold = MLuaNextGCThreshold(L, L->HeapTop);
+    L->GCPending = FALSE;
     return;
   }
 

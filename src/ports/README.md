@@ -44,6 +44,9 @@ in this directory), or `-Dport_header=path/to/board.h` — or define
 | `MLUA_DEFAULT_GC_THRESHOLD_PERCENT` | `75` | Heap-fill percent that triggers a collection. |
 | `MLUA_GC_HEADROOM_DIV` | `4` | Headroom-proportional pacing: the per-cycle garbage allowance is at least free-heap/DIV on top of the live-growth percentage. Collapses accumulator-loop collection counts in roomy heaps; degenerates to the classic formula in tight ones. `0` compiles the term out (the TI-84 CE keeps its exact historical pacing). |
 | `MLUA_PARSE_MAX_DEPTH` | `256` | Parser recursion bound (C-stack depth, roughly one `ParseExpr` frame per level). Lower it on targets with a small C stack. |
+| `MLUA_UNDUMP_MAX_DEPTH` | `MLUA_PARSE_MAX_DEPTH` | Maximum nested prototype depth accepted by the bytecode loader. The TI-84 CE inherits its parser limit of 32. |
+| `MLUA_PATTERN_MAX_DEPTH` | `MLUA_PARSE_MAX_DEPTH` | Native recursion bound for one Lua-pattern match attempt. Exhaustion raises `pattern too complex`. |
+| `MLUA_PATTERN_MAX_STEPS` | `1000000` | Whole-operation Lua-pattern work budget, shared across backtracking and candidate start positions. The TI-84 CE uses 50,000. |
 | `MLUA_STACKTRACE_BUF_SIZE` | `2048` | Static BSS buffer the runtime-error stack trace is built into. Writes are clamped and the result is always NUL-terminated, so smaller buffers just truncate deep traces (one frame line runs ~20–40 bytes). |
 | `MLUA_STRING_TABLE_INITIAL_SIZE` | `64` | Initial intern-table capacity in slots (one `MLuaValue` each); also the floor the post-GC shrink pass rehashes down to. Power of two. |
 | `MLUA_ENABLE_LINEINFO` | `1` | `0` drops the per-function PC→line map: protos lose the map fields (~80 B minimum per function), errors report no line number, traces print `?`. The bytecode format is unchanged (the section is written empty and skipped on load). |

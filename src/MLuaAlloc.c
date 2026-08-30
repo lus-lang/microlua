@@ -9,15 +9,69 @@
 #include "MLuaString.h"
 #include "MLuaTable.h"
 
+/* Vector states keep allocator-owned objects in individually reclaimable
+ * blocks.  The prefix is outside the GC object span, so the public object
+ * representation and constrained-heap walker stay unchanged. */
+typedef struct MLuaVectorBlock {
+  struct MLuaVectorBlock *Next;
+  Size Capacity;
+  Bool InUse;
+} MLuaVectorBlock;
+
+#define VECTOR_PREFIX_SIZE ALIGN_UP(sizeof(MLuaVectorBlock), MLUA_ALIGNMENT)
+
+static Bool AlignSize(Size value, Size *out) {
+  if (!MLuaSizeAdd(value, MLUA_ALIGNMENT - 1, out)) {
+    return FALSE;
+  }
+  *out &= ~((Size)MLUA_ALIGNMENT - 1);
+  return TRUE;
+}
+
+static MLuaVectorBlock *VectorHead(MLuaState *L) {
+  return (MLuaVectorBlock *)L->HeapBase;
+}
+
+static void VectorSetHead(MLuaState *L, MLuaVectorBlock *head) {
+  L->HeapBase = (U8 *)head;
+}
+
+static void *VectorPayload(MLuaVectorBlock *block) {
+  return (U8 *)block + VECTOR_PREFIX_SIZE;
+}
+
+static Size VectorBlockBytes(MLuaVectorBlock *block) {
+  return VECTOR_PREFIX_SIZE + block->Capacity;
+}
+
 /* ========================================================================== */
 /* State Initialization                                                       */
 /* ========================================================================== */
 
 Size MLuaNextGCThreshold(MLuaState *L, Size used) {
-  Size growth = (used * MLUA_DEFAULT_GC_THRESHOLD_PERCENT) / 100;
+  Size growth;
   Size threshold;
   Size reserve;
   Size ceiling;
+
+  if (!MLuaSizeMul(used, MLUA_DEFAULT_GC_THRESHOLD_PERCENT, &growth)) {
+    growth = (Size)-1;
+  } else {
+    growth /= 100;
+  }
+
+  if (growth < MLUA_GC_GROWTH_FLOOR) {
+    growth = MLUA_GC_GROWTH_FLOOR;
+  }
+
+  /* Vector states have no fixed heap wall. Pace collections from live native
+   * bytes and saturate cleanly at the address-space limit. */
+  if (L->AllocFunc) {
+    if (!MLuaSizeAdd(used, growth, &threshold)) {
+      return (Size)-1;
+    }
+    return threshold;
+  }
 
   /*
    * Keep an allocation reserve below the heap wall. Allocations never
@@ -35,9 +89,6 @@ Size MLuaNextGCThreshold(MLuaState *L, Size used) {
   }
   ceiling = L->HeapSize - reserve;
 
-  if (growth < MLUA_GC_GROWTH_FLOOR) {
-    growth = MLUA_GC_GROWTH_FLOOR;
-  }
 #if MLUA_GC_HEADROOM_DIV
   /* Headroom term (see MLuaConfig.h): with lots of free heap, allow more
    * garbage per cycle -- compaction cost scales with live bytes, not
@@ -138,6 +189,8 @@ MLuaState *MLuaNewConstrainedState(void *memory, Size size) {
   Size stateSize;
   Size evalBytes, localsBytes, argsBytes, framesBytes;
   Size remaining;
+  Size required;
+  Size minState;
 
   if (!memory || size < MLUA_MIN_HEAP_SIZE) {
     return NULL; /* Need at least 4KB */
@@ -150,8 +203,9 @@ MLuaState *MLuaNewConstrainedState(void *memory, Size size) {
   size = size - (Size)((U8 *)base - (U8 *)memory);
 
   /* State structure at start of heap */
-  stateSize = ALIGN_UP(sizeof(MLuaState), MLUA_ALIGNMENT);
-  if (size < stateSize + MLUA_MIN_HEAP_SLACK) {
+  if (!AlignSize(sizeof(MLuaState), &stateSize) ||
+      !MLuaSizeAdd(stateSize, MLUA_MIN_HEAP_SLACK, &minState) ||
+      size < minState) {
     return NULL; /* Not enough space */
   }
 
@@ -169,17 +223,25 @@ MLuaState *MLuaNewConstrainedState(void *memory, Size size) {
   L->FreeFunc = NULL;
 
   /* Calculate array sizes */
-  evalBytes = MLUA_DEFAULT_STACK_SIZE * sizeof(MLuaValue);
-  evalBytes = ALIGN_UP(evalBytes, MLUA_ALIGNMENT);
-  localsBytes = MLUA_DEFAULT_LOCALS_SIZE * sizeof(MLuaValue);
-  localsBytes = ALIGN_UP(localsBytes, MLUA_ALIGNMENT);
-  argsBytes = MLUA_DEFAULT_ARGS_SIZE * sizeof(MLuaValue);
-  argsBytes = ALIGN_UP(argsBytes, MLUA_ALIGNMENT);
-  framesBytes = MLUA_DEFAULT_FRAMES_SIZE * sizeof(MLuaFrame);
-  framesBytes = ALIGN_UP(framesBytes, MLUA_ALIGNMENT);
+  if (!MLuaSizeMul(MLUA_DEFAULT_STACK_SIZE, sizeof(MLuaValue), &evalBytes) ||
+      !AlignSize(evalBytes, &evalBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_LOCALS_SIZE, sizeof(MLuaValue),
+                   &localsBytes) ||
+      !AlignSize(localsBytes, &localsBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_ARGS_SIZE, sizeof(MLuaValue), &argsBytes) ||
+      !AlignSize(argsBytes, &argsBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_FRAMES_SIZE, sizeof(MLuaFrame),
+                   &framesBytes) ||
+      !AlignSize(framesBytes, &framesBytes)) {
+    return NULL;
+  }
 
   remaining = size - L->HeapTop;
-  if (remaining < evalBytes + localsBytes + argsBytes + framesBytes + 512) {
+  required = 512;
+  if (!MLuaSizeAdd(required, evalBytes, &required) ||
+      !MLuaSizeAdd(required, localsBytes, &required) ||
+      !MLuaSizeAdd(required, argsBytes, &required) ||
+      !MLuaSizeAdd(required, framesBytes, &required) || remaining < required) {
     return NULL; /* Not enough space for arrays */
   }
 
@@ -225,11 +287,20 @@ MLuaState *MLuaNewConstrainedState(void *memory, Size size) {
 MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
                               MLuaFreeFunc freeFn) {
   MLuaState *L;
-  Size evalBytes, localsBytes, argsBytes;
-  Size i;
+  Size evalBytes, localsBytes, argsBytes, framesBytes;
+  Size baseline;
 
   if (!allocFn) {
     return NULL; /* Must provide allocator */
+  }
+
+  if (!MLuaSizeMul(MLUA_DEFAULT_STACK_SIZE, sizeof(MLuaValue), &evalBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_LOCALS_SIZE, sizeof(MLuaValue),
+                   &localsBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_ARGS_SIZE, sizeof(MLuaValue), &argsBytes) ||
+      !MLuaSizeMul(MLUA_DEFAULT_FRAMES_SIZE, sizeof(MLuaFrame),
+                   &framesBytes)) {
+    return NULL;
   }
 
   /* Allocate state structure using custom allocator */
@@ -241,11 +312,10 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   MemSet(L, 0, sizeof(MLuaState));
 
   /* Vector mode: use custom allocator */
-  L->HeapBase = NULL; /* No fixed heap */
+  L->HeapBase = NULL; /* allocation-list head */
   L->HeapSize = 0;
   L->HeapTop = 0;
 #ifdef MLUA_MEMORY_DIAGNOSTICS
-  L->HeapPeak = 0;
   L->AllocCount = 0;
   L->AllocRequestedBytes = sizeof(MLuaState);
   L->AllocAlignedBytes = sizeof(MLuaState);
@@ -255,7 +325,6 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   L->FreeFunc = freeFn;
 
   /* Allocate EvalStack */
-  evalBytes = MLUA_DEFAULT_STACK_SIZE * sizeof(MLuaValue);
   L->EvalStack = (MLuaValue *)allocFn(L, ctx, evalBytes);
   if (!L->EvalStack) {
     if (freeFn)
@@ -266,7 +335,6 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   L->EvalTop = 0;
 
   /* Allocate Locals */
-  localsBytes = MLUA_DEFAULT_LOCALS_SIZE * sizeof(MLuaValue);
   L->Locals = (MLuaValue *)allocFn(L, ctx, localsBytes);
   if (!L->Locals) {
     if (freeFn) {
@@ -280,7 +348,6 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   L->LocalsTop = 0;
 
   /* Allocate Args */
-  argsBytes = MLUA_DEFAULT_ARGS_SIZE * sizeof(MLuaValue);
   L->Args = (MLuaValue *)allocFn(L, ctx, argsBytes);
   if (!L->Args) {
     if (freeFn) {
@@ -296,8 +363,7 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   L->ArgsCount = 0;
 
   /* Allocate Frames */
-  L->Frames =
-      (MLuaFrame *)allocFn(L, ctx, MLUA_DEFAULT_FRAMES_SIZE * sizeof(MLuaFrame));
+  L->Frames = (MLuaFrame *)allocFn(L, ctx, framesBytes);
   if (!L->Frames) {
     if (freeFn) {
       freeFn(L, ctx, L->Args);
@@ -310,21 +376,67 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
   L->FrameCap = MLUA_DEFAULT_FRAMES_SIZE;
   L->FrameTop = 0;
 
-  /* Initialize arrays with nil */
-  for (i = 0; i < L->EvalStackSize; i++) {
-    L->EvalStack[i] = MLUA_NIL;
+  if (!MLuaSizeAdd(sizeof(MLuaState), evalBytes, &baseline) ||
+      !MLuaSizeAdd(baseline, localsBytes, &baseline) ||
+      !MLuaSizeAdd(baseline, argsBytes, &baseline) ||
+      !MLuaSizeAdd(baseline, framesBytes, &baseline)) {
+    if (freeFn) {
+      freeFn(L, ctx, L->Frames);
+      freeFn(L, ctx, L->Args);
+      freeFn(L, ctx, L->Locals);
+      freeFn(L, ctx, L->EvalStack);
+      freeFn(L, ctx, L);
+    }
+    return NULL;
   }
-  for (i = 0; i < L->LocalsSize; i++) {
-    L->Locals[i] = MLUA_NIL;
-  }
-  for (i = 0; i < L->ArgsSize; i++) {
-    L->Args[i] = MLUA_NIL;
-  }
+  L->CarveEnd = baseline;
+  L->HeapSize = baseline;
+  L->HeapTop = baseline;
+  L->HeapPeak = baseline;
 
-  InitStateCommon(L, 0);     /* No fixed heap size in vector mode */
-  L->GCThreshold = (Size)-1; /* Disable automatic GC in vector mode for now */
+  InitStateCommon(L, 0); /* No fixed heap size in vector mode */
 
   return L;
+}
+
+void MLuaFreeState(MLuaState *L) {
+  MLuaVectorBlock *block;
+  MLuaFreeFunc freeFn;
+  void *ctx;
+  MLuaValue *eval;
+  MLuaValue *locals;
+  MLuaValue *args;
+  MLuaFrame *frames;
+
+  if (!L || !L->AllocFunc || !L->FreeFunc) {
+    return;
+  }
+
+  freeFn = L->FreeFunc;
+  ctx = L->AllocCtx;
+  if (L->CurrentThread) {
+    eval = L->MainCtx.EvalStack;
+    locals = L->MainCtx.Locals;
+    args = L->MainCtx.Args;
+    frames = L->MainCtx.Frames;
+  } else {
+    eval = L->EvalStack;
+    locals = L->Locals;
+    args = L->Args;
+    frames = L->Frames;
+  }
+
+  block = VectorHead(L);
+  while (block) {
+    MLuaVectorBlock *next = block->Next;
+    freeFn(L, ctx, block);
+    block = next;
+  }
+  freeFn(L, ctx, frames);
+  freeFn(L, ctx, args);
+  freeFn(L, ctx, locals);
+  freeFn(L, ctx, eval);
+  freeFn(L, ctx, L);
 }
 
 /* ========================================================================== */
@@ -344,6 +456,62 @@ Size MLuaMemoryFree(MLuaState *L) {
 
 Size MLuaMemoryTotal(MLuaState *L) { return L->HeapSize; }
 
+static void AddObjectStats(MLuaMemoryStats *out, MLuaGCHeader *obj) {
+  Size objSize = MLuaObjectSize(obj);
+  U8 objType = MLUA_OBJTYPE(obj);
+
+  if (objType < MLUA_MEMORY_TYPE_SLOTS) {
+    out->ObjectCount[objType]++;
+    out->ObjectBytes[objType] += objSize;
+  }
+
+  switch (objType) {
+  case OBJTYPE_STRING: {
+    MLuaStringHeader *sh = MLUA_STRHEADER(obj);
+    out->StringPayloadBytes += MLuaStrHeaderLen(sh) + 1;
+    break;
+  }
+  case OBJTYPE_TABLE: {
+    MLuaTableHeader *th = MLUA_TABLEHEADER(obj);
+    Size arrayBytes = th->ArraySize * sizeof(MLuaValue);
+    Size hashBytes = th->NodeCapacity * sizeof(MLuaTableNode);
+#if MLUA_TABLE_NUM_ARRAYS
+    if (MLuaTableArrayKind(th) == MLUA_TABLE_ARRAY_NUM) {
+      arrayBytes = sizeof(U32) + th->ArraySize * sizeof(MLUA_FLOAT);
+    }
+#endif
+    out->TableArrayBytes += arrayBytes;
+    out->TableHashBytes += hashBytes;
+    if (MLuaTableArrayIsInline(th)) {
+      out->TableInlineArrayBytes += arrayBytes;
+      out->TableInlineArrayCount++;
+    } else {
+      out->TableExternalArrayBytes += arrayBytes;
+    }
+    if (MLuaTableHashIsInline(th)) {
+      out->TableInlineHashBytes += hashBytes;
+      out->TableInlineHashCount++;
+    } else {
+      out->TableExternalHashBytes += hashBytes;
+    }
+    break;
+  }
+  case OBJTYPE_PROTO: {
+    MLuaProto *proto = MLUA_PROTOHEADER(obj);
+    out->ProtoCodeBytes += proto->CodeSize * sizeof(U8);
+    out->ProtoConstantsBytes += proto->ConstantsSize * sizeof(MLuaValue);
+    out->ProtoProtosBytes += proto->ProtosSize * sizeof(MLuaProto *);
+    out->ProtoUpvaluesBytes += proto->UpvaluesSize * sizeof(MLuaUpvalDesc);
+#if MLUA_ENABLE_LINEINFO
+    out->ProtoLineMapBytes += proto->LineMapSize * sizeof(proto->LineMap[0]);
+#endif
+    break;
+  }
+  default:
+    break;
+  }
+}
+
 void MLuaGetMemoryStats(MLuaState *L, MLuaMemoryStats *out) {
   U8 *scan;
   U8 *heapEnd;
@@ -358,11 +526,19 @@ void MLuaGetMemoryStats(MLuaState *L, MLuaMemoryStats *out) {
   out->HeapPeak = L->HeapPeak;
   out->HeapTotal = L->HeapSize;
   out->HeapBaseline = MLuaFirstObjOffset(L);
-  out->ExecReservedBytes =
-      ALIGN_UP(L->EvalStackSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
-      ALIGN_UP(L->LocalsSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
-      ALIGN_UP(L->ArgsSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
-      ALIGN_UP(L->FrameCap * sizeof(MLuaFrame), MLUA_ALIGNMENT);
+  if (L->AllocFunc) {
+    out->ExecReservedBytes =
+        MLUA_DEFAULT_STACK_SIZE * sizeof(MLuaValue) +
+        MLUA_DEFAULT_LOCALS_SIZE * sizeof(MLuaValue) +
+        MLUA_DEFAULT_ARGS_SIZE * sizeof(MLuaValue) +
+        MLUA_DEFAULT_FRAMES_SIZE * sizeof(MLuaFrame);
+  } else {
+    out->ExecReservedBytes =
+        ALIGN_UP(L->EvalStackSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
+        ALIGN_UP(L->LocalsSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
+        ALIGN_UP(L->ArgsSize * sizeof(MLuaValue), MLUA_ALIGNMENT) +
+        ALIGN_UP(L->FrameCap * sizeof(MLuaFrame), MLUA_ALIGNMENT);
+  }
   out->StringTableBytes = L->StringTableCap * sizeof(MLuaValue);
   out->LightFuncBytes = L->LightFuncCap * sizeof(void *);
 #ifdef MLUA_MEMORY_DIAGNOSTICS
@@ -371,7 +547,17 @@ void MLuaGetMemoryStats(MLuaState *L, MLuaMemoryStats *out) {
   out->AllocAlignedBytes = L->AllocAlignedBytes;
 #endif
 
-  if (L->AllocFunc || !L->HeapBase) {
+  if (L->AllocFunc) {
+    MLuaVectorBlock *block;
+    for (block = VectorHead(L); block; block = block->Next) {
+      if (block->InUse) {
+        AddObjectStats(out, (MLuaGCHeader *)VectorPayload(block));
+      }
+    }
+    return;
+  }
+
+  if (!L->HeapBase) {
     return;
   }
 
@@ -381,63 +567,11 @@ void MLuaGetMemoryStats(MLuaState *L, MLuaMemoryStats *out) {
   while (scan < heapEnd) {
     MLuaGCHeader *obj = (MLuaGCHeader *)scan;
     Size objSize = MLuaObjectSize(obj);
-    U8 objType = MLUA_OBJTYPE(obj);
 
     if (objSize == 0 || objSize > (Size)(heapEnd - scan)) {
       break;
     }
-
-    if (objType < MLUA_MEMORY_TYPE_SLOTS) {
-      out->ObjectCount[objType]++;
-      out->ObjectBytes[objType] += objSize;
-    }
-
-    switch (objType) {
-    case OBJTYPE_STRING: {
-      MLuaStringHeader *sh = MLUA_STRHEADER(obj);
-      out->StringPayloadBytes += MLuaStrHeaderLen(sh) + 1;
-      break;
-    }
-    case OBJTYPE_TABLE: {
-      MLuaTableHeader *th = MLUA_TABLEHEADER(obj);
-      Size arrayBytes = th->ArraySize * sizeof(MLuaValue);
-      Size hashBytes = th->NodeCapacity * sizeof(MLuaTableNode);
-#if MLUA_TABLE_NUM_ARRAYS
-      if (MLuaTableArrayKind(th) == MLUA_TABLE_ARRAY_NUM) {
-        /* Raw-float buffer: U32 length prefix + MLUA_FLOAT elements */
-        arrayBytes = sizeof(U32) + th->ArraySize * sizeof(MLUA_FLOAT);
-      }
-#endif
-      out->TableArrayBytes += arrayBytes;
-      out->TableHashBytes += hashBytes;
-      if (MLuaTableArrayIsInline(th)) {
-        out->TableInlineArrayBytes += arrayBytes;
-        out->TableInlineArrayCount++;
-      } else {
-        out->TableExternalArrayBytes += arrayBytes;
-      }
-      if (MLuaTableHashIsInline(th)) {
-        out->TableInlineHashBytes += hashBytes;
-        out->TableInlineHashCount++;
-      } else {
-        out->TableExternalHashBytes += hashBytes;
-      }
-      break;
-    }
-    case OBJTYPE_PROTO: {
-      MLuaProto *proto = MLUA_PROTOHEADER(obj);
-      out->ProtoCodeBytes += proto->CodeSize * sizeof(U8);
-      out->ProtoConstantsBytes += proto->ConstantsSize * sizeof(MLuaValue);
-      out->ProtoProtosBytes += proto->ProtosSize * sizeof(MLuaProto *);
-      out->ProtoUpvaluesBytes += proto->UpvaluesSize * sizeof(MLuaUpvalDesc);
-#if MLUA_ENABLE_LINEINFO
-      out->ProtoLineMapBytes += proto->LineMapSize * sizeof(proto->LineMap[0]);
-#endif
-      break;
-    }
-    default:
-      break;
-    }
+    AddObjectStats(out, obj);
 
     scan += objSize;
   }
@@ -465,18 +599,90 @@ static void *CoreAlloc(MLuaState *L, Size size, Bool clear) {
 
   /* Vector mode: use custom allocator */
   if (L->AllocFunc) {
-    ptr = L->AllocFunc(L, L->AllocCtx, size);
-    if (ptr && clear) {
-      MemSet(ptr, 0, size);
+    MLuaVectorBlock *block = NULL;
+    MLuaVectorBlock *prev = NULL;
+    MLuaVectorBlock *scan;
+    Size blockBytes;
+    Size newHeapSize;
+    Size newHeapTop;
+    Bool newBlock = FALSE;
+
+    if (!AlignSize(size, &aligned)) {
+      return NULL;
     }
+
+    /* A freeFn-less arena cannot return blocks upstream, so reuse a dead
+     * block internally. With a real free function dead blocks are removed by
+     * the sweep and this loop is normally empty. */
+    for (scan = VectorHead(L); scan; prev = scan, scan = scan->Next) {
+      if (!scan->InUse && scan->Capacity >= aligned) {
+        block = scan;
+        break;
+      }
+    }
+
+    if (block) {
+      if (prev) {
+        prev->Next = block->Next;
+        block->Next = VectorHead(L);
+        VectorSetHead(L, block);
+      }
+    } else {
+      if (!MLuaSizeAdd(VECTOR_PREFIX_SIZE, aligned, &blockBytes)) {
+        return NULL;
+      }
+      if (!MLuaSizeAdd(L->HeapSize, blockBytes, &newHeapSize) ||
+          !MLuaSizeAdd(L->HeapTop, blockBytes, &newHeapTop)) {
+        return NULL;
+      }
+      block = (MLuaVectorBlock *)L->AllocFunc(L, L->AllocCtx, blockBytes);
+      if (!block) {
+        return NULL;
+      }
+      block->Next = VectorHead(L);
+      block->Capacity = aligned;
+      newBlock = TRUE;
+      VectorSetHead(L, block);
+      L->HeapSize = newHeapSize;
+      L->HeapTop = newHeapTop;
+    }
+
+    block->InUse = TRUE;
+    blockBytes = VectorBlockBytes(block);
+    if (!newBlock) {
+      if (!MLuaSizeAdd(L->HeapTop, blockBytes, &newHeapTop)) {
+        block->InUse = FALSE;
+        return NULL;
+      }
+      L->HeapTop = newHeapTop;
+    }
+    if (L->HeapTop > L->HeapPeak) {
+      L->HeapPeak = L->HeapTop;
+    }
+    if (L->GCEnabled && L->HeapTop > L->GCThreshold) {
+      L->GCPending = TRUE;
+    }
+#ifdef MLUA_MEMORY_DIAGNOSTICS
+    L->AllocCount++;
+    L->AllocRequestedBytes += size;
+    L->AllocAlignedBytes += aligned;
+#endif
+    ptr = VectorPayload(block);
+    if (clear) {
+      MemSet(ptr, 0, aligned);
+    }
+#ifdef MLUA_MEMORY_DIAGNOSTICS
+    else {
+      MemSet(ptr, 0xAB, aligned);
+    }
+#endif
     return ptr;
   }
 
   /* Constrained mode: bump-pointer allocation */
-  if (size > (Size)-1 - (MLUA_ALIGNMENT - 1)) {
+  if (!AlignSize(size, &aligned)) {
     return NULL;
   }
-  aligned = ALIGN_UP(size, MLUA_ALIGNMENT);
 
   /*
    * Crossing the threshold only REQUESTS a collection: the VM collects at
@@ -530,6 +736,7 @@ static void *CoreAlloc(MLuaState *L, Size size, Bool clear) {
 static void *AllocRaw(MLuaState *L, Size size, Bool clear) {
   MLuaGCHeader *header;
   Size totalSize;
+  Size alignedSize;
 
   if (size == 0) {
     return NULL;
@@ -543,11 +750,9 @@ static void *AllocRaw(MLuaState *L, Size size, Bool clear) {
    * would make compaction useless for a bump allocator). Unmarked raw
    * buffers — transient scratch, dead owners — are reclaimed.
    */
-  if (size > (Size)-1 - sizeof(MLuaGCHeader)) {
-    return NULL;
-  }
-  totalSize = sizeof(MLuaGCHeader) + size;
-  if (ALIGN_UP(totalSize, MLUA_ALIGNMENT) > (Size)0xFFFFFFFFU) {
+  if (!MLuaSizeAdd(sizeof(MLuaGCHeader), size, &totalSize) ||
+      !AlignSize(totalSize, &alignedSize) ||
+      alignedSize > (Size)0xFFFFFFFFU) {
     return NULL;
   }
   header = (MLuaGCHeader *)CoreAlloc(L, totalSize, clear);
@@ -556,7 +761,7 @@ static void *AllocRaw(MLuaState *L, Size size, Bool clear) {
   }
 
   header->Flags = (U8)OBJTYPE_RAW;
-  header->CachedSize = (U32)ALIGN_UP(totalSize, MLUA_ALIGNMENT);
+  header->CachedSize = (U32)alignedSize;
   header->Forward = NULL;
 
   return MLUA_OBJDATA(header);
@@ -568,6 +773,80 @@ void *MLuaAllocNC(MLuaState *L, Size size) {
   return AllocRaw(L, size, FALSE);
 }
 
+Size MLuaAllocCheckpoint(MLuaState *L) {
+  if (!L || L->AllocFunc) {
+    return (Size)-1;
+  }
+  return L->HeapTop;
+}
+
+static void VectorReleaseBlock(MLuaState *L, MLuaVectorBlock *target) {
+  MLuaVectorBlock *block = VectorHead(L);
+  MLuaVectorBlock *prev = NULL;
+  while (block && block != target) {
+    prev = block;
+    block = block->Next;
+  }
+  if (!block || !block->InUse) {
+    return;
+  }
+
+  block->InUse = FALSE;
+  L->HeapTop -= VectorBlockBytes(block);
+  if (L->FreeFunc) {
+    if (prev) {
+      prev->Next = block->Next;
+    } else {
+      VectorSetHead(L, block->Next);
+    }
+    L->HeapSize -= VectorBlockBytes(block);
+    L->FreeFunc(L, L->AllocCtx, block);
+  }
+}
+
+void MLuaAllocRelease(MLuaState *L, void *payload) {
+  MLuaGCHeader *header;
+  MLuaVectorBlock *block;
+  if (!L || !L->AllocFunc || !payload) {
+    return;
+  }
+  header = MLUA_OBJHEADER(payload);
+  block = (MLuaVectorBlock *)((U8 *)header - VECTOR_PREFIX_SIZE);
+  VectorReleaseBlock(L, block);
+}
+
+void MLuaAllocRewind(MLuaState *L, Size checkpoint) {
+  if (!L || L->AllocFunc || checkpoint == (Size)-1) {
+    return;
+  }
+  if (checkpoint >= L->CarveEnd && checkpoint <= L->HeapTop) {
+    L->HeapTop = checkpoint;
+  }
+}
+
+void MLuaVectorSweep(MLuaState *L) {
+  MLuaVectorBlock *block;
+  MLuaVectorBlock *next;
+
+  if (!L || !L->AllocFunc) {
+    return;
+  }
+  block = VectorHead(L);
+  while (block) {
+    MLuaGCHeader *obj = (MLuaGCHeader *)VectorPayload(block);
+    next = block->Next;
+    if (block->InUse) {
+      if (MLuaGCIsMarked(obj)) {
+        obj->Flags &= (U8)~GCFLAG_MARKED;
+        obj->Forward = NULL;
+      } else {
+        VectorReleaseBlock(L, block);
+      }
+    }
+    block = next;
+  }
+}
+
 /* ========================================================================== */
 /* GC-Managed Object Allocation                                               */
 /* ========================================================================== */
@@ -575,14 +854,13 @@ void *MLuaAllocNC(MLuaState *L, Size size) {
 static MLuaGCHeader *AllocObject(MLuaState *L, U8 objType, Size dataSize,
                                  Bool clear) {
   Size totalSize;
+  Size alignedSize;
   MLuaGCHeader *header;
 
   /* Calculate total size: header + data */
-  if (dataSize > (Size)-1 - sizeof(MLuaGCHeader)) {
-    return NULL;
-  }
-  totalSize = sizeof(MLuaGCHeader) + dataSize;
-  if (ALIGN_UP(totalSize, MLUA_ALIGNMENT) > (Size)0xFFFFFFFFU) {
+  if (!MLuaSizeAdd(sizeof(MLuaGCHeader), dataSize, &totalSize) ||
+      !AlignSize(totalSize, &alignedSize) ||
+      alignedSize > (Size)0xFFFFFFFFU) {
     return NULL;
   }
 
@@ -594,7 +872,7 @@ static MLuaGCHeader *AllocObject(MLuaState *L, U8 objType, Size dataSize,
   /* Initialize header with packed type in flags. CachedSize is the full
    * ALIGNED span so the heap walk steps exactly to the next header. */
   header->Flags = objType & GCFLAG_TYPE_MASK;
-  header->CachedSize = (U32)ALIGN_UP(totalSize, MLUA_ALIGNMENT);
+  header->CachedSize = (U32)alignedSize;
   header->Forward = NULL;
 
   return header;

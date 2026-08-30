@@ -6,6 +6,7 @@
 #include "MLuaUndump.h"
 #include "MLuaDump.h"
 #include "MLuaString.h"
+#include "MLuaVerify.h"
 #if MLUA_FLOAT_BITS < 64
 #include "MLuaFloatBits.h" /* boundary conversion; not needed for binary64 */
 #endif
@@ -25,9 +26,20 @@ typedef struct {
   const U8 *Data;
   Size Len;
   Size Pos;
+  Size Budget;
+  Size Charged;
   int Endian;
   const char *Error;
 } BCReader;
+
+static Bool Charge(BCReader *r, Size bytes) {
+  if (r->Charged > r->Budget || bytes > r->Budget - r->Charged) {
+    r->Error = "bytecode allocation budget exceeded";
+    return FALSE;
+  }
+  r->Charged += bytes;
+  return TRUE;
+}
 
 static void Fail(BCReader *r, const char *msg) {
   if (!r->Error) {
@@ -123,10 +135,30 @@ static MLuaValue ReadValue(BCReader *r) {
     return MLUA_FALSE;
   case 2:
     return MLUA_TRUE;
-  case 3:
-    return MLuaMakeInt(r->L, ReadI32(r));
-  case 4:
-    return MLuaMakeNumber(r->L, ReadNumber(r));
+  case 3: {
+    I32 value = ReadI32(r);
+#if MLUA_PTR_SIZE == 4
+    /* A hostile chunk can select only full-width values, forcing every
+     * constant into a heap box on the alignment-tagged representation. */
+    if (!Charge(r, sizeof(MLuaGCHeader) + sizeof(I32) +
+                       MLUA_ALIGNMENT - 1)) {
+      return MLUA_NIL;
+    }
+#endif
+    return MLuaMakeInt(r->L, value);
+  }
+  case 4: {
+    double value = ReadNumber(r);
+#if MLUA_PTR_SIZE == 4
+    /* Numbers are heap objects on 32-bit targets (integral values may use a
+     * smaller representation, so charging the worst case is conservative). */
+    if (!Charge(r, sizeof(MLuaGCHeader) + sizeof(MLUA_FLOAT) +
+                       MLUA_ALIGNMENT - 1)) {
+      return MLUA_NIL;
+    }
+#endif
+    return MLuaMakeNumber(r->L, value);
+  }
   case 5:
     len = ReadU32(r);
     if (len > BC_MAX_CODE_SIZE) {
@@ -135,6 +167,15 @@ static MLuaValue ReadValue(BCReader *r) {
     }
     if (!Need(r, (Size)len)) {
       return MLUA_NIL;
+    }
+    {
+      Size charge;
+      if (!MLuaSizeAdd((Size)len, sizeof(MLuaGCHeader) +
+                                      sizeof(MLuaStringHeader) + 1,
+                       &charge) ||
+          !Charge(r, charge)) {
+        return MLUA_NIL;
+      }
     }
     v = MLuaStringNew(r->L, (const char *)(r->Data + r->Pos), (Size)len);
     r->Pos += (Size)len;
@@ -158,6 +199,13 @@ static Bool AllocArray(BCReader *r, void **out, U32 count, Size elemSize,
     return FALSE;
   }
   bytes = (Size)count * elemSize;
+  {
+    Size charge;
+    if (!MLuaSizeAdd(bytes, sizeof(MLuaGCHeader), &charge) ||
+        !Charge(r, charge)) {
+      return FALSE;
+    }
+  }
   *out = MLuaAlloc(r->L, bytes);
   if (!*out) {
     Fail(r, "out of memory loading bytecode");
@@ -167,108 +215,23 @@ static Bool AllocArray(BCReader *r, void **out, U32 count, Size elemSize,
   return TRUE;
 }
 
-static Bool ValidateCode(BCReader *r, MLuaProto *p) {
-  Size pc = 0;
-  while (pc < p->CodeSize) {
-    U8 op = p->Code[pc];
-    Size size;
-    U8 operand = 0;
-
-    if (op >= OP_COUNT) {
-      Fail(r, "invalid bytecode opcode");
-      return FALSE;
-    }
-
-    size = MLuaOpSize((MLuaOpCode)op);
-    if (size != 1 && size != 2) {
-      Fail(r, "invalid bytecode instruction size");
-      return FALSE;
-    }
-    if (pc + size > p->CodeSize) {
-      Fail(r, "truncated bytecode instruction");
-      return FALSE;
-    }
-    if (size == 2) {
-      operand = p->Code[pc + 1];
-    }
-
-    switch ((MLuaOpCode)op) {
-    case OP_CLEARLOCAL:
-    case OP_GETLOCAL:
-    case OP_GETLOCAL_CLEAR:
-    case OP_SETLOCAL:
-      if (operand >= p->NumLocals) {
-        Fail(r, "bytecode local index out of range");
-        return FALSE;
-      }
-      break;
-    case OP_ADD_SET:
-#if MLUA_VM_FUSED_LOCALS_OPS
-      if (operand >= p->NumLocals) {
-        Fail(r, "bytecode local index out of range");
-        return FALSE;
-      }
-      break;
-#endif
-      /* fall through to the fence when the handlers are compiled out */
-    case OP_GETLOCAL2:
-#if MLUA_VM_FUSED_LOCALS_OPS
-      if (op == OP_GETLOCAL2 && ((operand >> 4) >= p->NumLocals ||
-                                 (operand & 0x0F) >= p->NumLocals)) {
-        Fail(r, "bytecode local index out of range");
-        return FALSE;
-      }
-      break;
-#else
-      /* This build omits the fused-locals handlers
-       * (MLUA_VM_FUSED_LOCALS_OPS=0): reject at load, deterministically,
-       * instead of hitting an unknown opcode mid-run. Recompile the chunk
-       * with MLUA_PARSE_FUSE_LOCALS=0. */
-      Fail(r, "bytecode uses fused-locals opcodes this build omits");
-      return FALSE;
-#endif
-    case OP_LOADK:
-    case OP_GETGLOBAL_K:
-      if ((Size)operand >= p->ConstantsSize) {
-        Fail(r, "bytecode constant index out of range");
-        return FALSE;
-      }
-      break;
-    case OP_GETTABLE_LL:
-    case OP_SETTABLE_LL:
-      /* Both packed nibbles are local slots */
-      if ((operand >> 4) >= p->NumLocals || (operand & 0x0F) >= p->NumLocals) {
-        Fail(r, "bytecode local index out of range");
-        return FALSE;
-      }
-      break;
-    case OP_CLOSURE:
-      if ((Size)operand >= p->ProtosSize) {
-        Fail(r, "bytecode proto index out of range");
-        return FALSE;
-      }
-      break;
-    case OP_GETUPVAL:
-    case OP_SETUPVAL:
-      if ((Size)operand >= p->UpvaluesSize) {
-        Fail(r, "bytecode upvalue index out of range");
-        return FALSE;
-      }
-      break;
-    default:
-      break;
-    }
-
-    pc += size;
-  }
-  return TRUE;
-}
-
-static MLuaProto *ReadProto(BCReader *r) {
-  MLuaProto *p = MLuaProtoNew(r->L);
+static MLuaProto *ReadProto(BCReader *r, Size depth) {
+  MLuaProto *p;
   U32 count;
   U32 i;
 
+  if (depth >= MLUA_UNDUMP_MAX_DEPTH) {
+    Fail(r, "bytecode prototype nesting too deep");
+    return NULL;
+  }
+  {
+    Size charge;
+    if (!MLuaSizeAdd(sizeof(MLuaGCHeader), sizeof(MLuaProto), &charge) ||
+        !Charge(r, charge)) {
+      return NULL;
+    }
+  }
+  p = MLuaProtoNew(r->L);
   if (!p) {
     Fail(r, "out of memory loading bytecode");
     return NULL;
@@ -325,6 +288,10 @@ static MLuaProto *ReadProto(BCReader *r) {
   }
 
   count = ReadU32(r);
+  if (count > 255) {
+    Fail(r, "bytecode upvalue table too large");
+    return NULL;
+  }
   p->UpvaluesSize = (Size)count;
   if (!AllocArray(r, (void **)&p->Upvalues, count, sizeof(MLuaUpvalDesc),
                   "bytecode upvalue table too large")) {
@@ -346,7 +313,7 @@ static MLuaProto *ReadProto(BCReader *r) {
     return NULL;
   }
   for (i = 0; i < count; i++) {
-    p->Protos[i] = ReadProto(r);
+    p->Protos[i] = ReadProto(r, depth + 1);
     if (!p->Protos[i]) {
       return NULL;
     }
@@ -384,16 +351,18 @@ static MLuaProto *ReadProto(BCReader *r) {
     p->LineMapSize = kept;
   }
 #else
-  /* Line info disabled: consume the section without storing it. */
-  for (i = 0; i < count; i++) {
-    (void)ReadU32(r);
-    (void)ReadU32(r);
+  /* Line info disabled: preflight and skip the fixed-width section once.
+   * Do not spin count times after a truncated reader has already failed. */
+  {
+    Size bytes;
+    if (count > BC_MAX_COUNT || (Size)count > MLUA_IDX_MAX ||
+        !MLuaSizeMul((Size)count, 8, &bytes) || !Need(r, bytes)) {
+      Fail(r, "bytecode line map too large");
+      return NULL;
+    }
+    r->Pos += bytes;
   }
 #endif
-
-  if (!ValidateCode(r, p)) {
-    return NULL;
-  }
 
   return p;
 }
@@ -404,10 +373,22 @@ MLuaProto *MLuaUndump(MLuaState *L, const char *data, Size len) {
   U8 version, format, flags, intSize, sizeFieldSize, instructionSize;
   U8 numberSize, floatFormat;
 
+  if (!L) {
+    return NULL;
+  }
+  if (!data && len != 0) {
+    L->ErrorMsg = "invalid bytecode buffer";
+    return NULL;
+  }
   MemSet(&r, 0, sizeof(r));
   r.L = L;
   r.Data = (const U8 *)data;
   r.Len = len;
+  if (len > ((Size)-1 - 1024) / 8) {
+    L->ErrorMsg = "bytecode allocation budget too large";
+    return NULL;
+  }
+  r.Budget = len * 8 + 1024;
 
   if (!Need(&r, 13)) {
     L->ErrorMsg = r.Error;
@@ -450,13 +431,16 @@ MLuaProto *MLuaUndump(MLuaState *L, const char *data, Size len) {
     return NULL;
   }
 
-  proto = ReadProto(&r);
+  proto = ReadProto(&r, 0);
   if (!proto) {
     L->ErrorMsg = r.Error ? r.Error : "invalid bytecode";
     return NULL;
   }
   if (r.Pos != r.Len) {
     L->ErrorMsg = "trailing data after bytecode chunk";
+    return NULL;
+  }
+  if (!MLuaVerifyProto(L, proto)) {
     return NULL;
   }
   return proto;

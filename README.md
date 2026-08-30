@@ -23,7 +23,7 @@ MicroLua (`mlua`) is a tiny, reasonably complete Lua runtime. It is good for emb
 - The interpreter is a compact stack machine whose instructions are always one or two bytes.
 - The parser is a single-pass Pratt compiler that emits bytecode directly and can be compiled out for bytecode-only embedded targets.
 - Port configuration covers value representation, fixed-width C types, native float width, optional dump/pack engines, computed-goto dispatch, and opcode profiling.
-- The garbage collector compacts the heap at safepoints to reclaim memory and remove fragmentation.
+- The garbage collector compacts constrained heaps and mark-sweeps vector states at safepoints.
 - Table arrays reject holes at runtime to keep dense sequences compact.
 - Strings and scripts are UTF-8, with codepoint-aware core string operations and deliberately byte/ASCII-oriented pattern matching and case conversion.
 - The `math`, `table`, `string`, and `coroutine` libraries include the expected core APIs plus conveniences such as `table.pack`, `table.unpack`, integer math helpers, binary string packing, and coroutine close/yieldability support.
@@ -87,6 +87,12 @@ execution-critical fields with fixed widths, and stores numeric constants as
 canonical IEEE-754 binary64 values. A target may use a narrower native
 `MLUA_FLOAT`, with numeric values narrowed or widened at the bytecode boundary
 when the configured format supports it.
+
+Embedders can use `MLuaNewConstrainedState` for caller-owned fixed storage or
+`MLuaNewVectorState` for callback allocation. Vector states reclaim dead
+objects during GC; call `MLuaFreeState` to release their objects, execution
+arrays, and state when a free callback is available. `MLuaFreeState` is a no-op
+for constrained states and for free-callback-less caller-owned arenas.
 
 Port-specific settings are centralized in `src/MLuaConfig.h`. A board port can
 override pointer size, heap alignment, default stack/frame sizes, GC threshold,

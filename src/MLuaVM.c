@@ -328,11 +328,11 @@ MLuaValue MLuaArith(MLuaState *L, MLuaOpCode op, MLuaValue a, MLuaValue b) {
     I32 ib = IsInt(b) ? MLuaGetIntVal(b) : 0;
     switch (op) {
     case OP_ADD:
-      return MLuaMakeInt(L, ia + ib);
+      return MLuaMakeInt(L, MLuaI32Add(ia, ib));
     case OP_SUB:
-      return MLuaMakeInt(L, ia - ib);
+      return MLuaMakeInt(L, MLuaI32Sub(ia, ib));
     case OP_MUL:
-      return MLuaMakeInt(L, ia * ib);
+      return MLuaMakeInt(L, MLuaI32Mul(ia, ib));
     case OP_MOD:
       /* MLUA_INT_MIN % -1 is mathematically 0 but traps on x86 (the
        * paired quotient overflows I32) -- hardware UB, not a semantic
@@ -342,7 +342,7 @@ MLuaValue MLuaArith(MLuaState *L, MLuaOpCode op, MLuaValue a, MLuaValue b) {
       }
       return MLuaMakeInt(L, ia % ib);
     case OP_UNM:
-      return MLuaMakeInt(L, -ia);
+      return MLuaMakeInt(L, MLuaI32Neg(ia));
     default:
       break; /* Fall through to float path */
     }
@@ -362,7 +362,7 @@ MLuaValue MLuaArith(MLuaState *L, MLuaOpCode op, MLuaValue a, MLuaValue b) {
   case OP_DIV:
     return MakeNumber(L, nb != 0 ? na / nb : 0);
   case OP_MOD:
-    return MakeNumber(L, nb != 0 ? na - (I32)(na / nb) * nb : 0);
+    return MakeNumber(L, nb != 0 ? MathFmod(na, nb) : 0);
   case OP_POW: {
     /* Simple integer power */
     double result = 1.0;
@@ -473,28 +473,24 @@ MLuaValue MLuaConcat(MLuaState *L, int count) {
   /* Concatenate 'count' values from top of stack into a single string */
   Size totalLen = 0;
   Bool allStrings = TRUE;
-  char scratch[128]; /* small-result assembly, see below */
-  U8 *buffer;
+  MLuaStringBuilder builder;
+  char *buffer;
   U8 *p;
+  U32 hash = MLUA_STRING_HASH_BASIS;
+  Bool ascii = TRUE;
   int i;
 
   if (count <= 0) {
     return MLuaStringNew(L, "", 0);
   }
 
-  /* First pass: type check and compute the EXACT total length. Numbers
-   * render through the same MLuaValueToStr as table.concat/tostring, so
-   * every numeric type concatenates consistently (floats used to be
-   * dropped outright here, and INT_MIN's negation corrupted digits). */
+  /* Most concatenations already contain only strings.  Type-check that hot
+   * path first and let MLuaStringConcatMany measure once rather than twice. */
   for (i = 0; i < count; i++) {
     MLuaValue v = L->EvalStack[L->EvalTop - count + i];
-    if (IsString(v)) {
-      totalLen += MLuaStringLen(v);
-    } else if (IsShortStr(v)) {
-      totalLen += MLuaShortStrLen(v);
+    if (IsString(v) || IsShortStr(v)) {
+      continue;
     } else if (IsInt(v) || MLuaIsNumber(v)) {
-      char numBuf[40];
-      totalLen += MLuaValueToStr(L, v, numBuf, sizeof(numBuf));
       allStrings = FALSE;
     } else {
       /* Invalid type for concatenation */
@@ -514,54 +510,73 @@ MLuaValue MLuaConcat(MLuaState *L, int count) {
     return MLuaStringConcatMany(L, &L->EvalStack[L->EvalTop - count], count);
   }
 
-  /* Assemble on the C stack when the result is small - the common
-   * `s = s .. i` loop shape - so each iteration stops leaving a throwaway
-   * RAW buffer behind for the GC. Large results still use the heap. */
-  if (totalLen + 1 <= sizeof(scratch)) {
-    buffer = (U8 *)scratch;
-  } else {
-    buffer = (U8 *)MLuaAllocNC(L, totalLen + 1);
-    if (!buffer) {
-      /* The nil sentinel only raises when ErrorMsg is set; a bare nil
-       * would flow onward as a value (e.g. silently deleting the target
-       * of `t[#t+1] = a .. b`). */
-      L->ErrorMsg = "out of memory";
-      return MLUA_NIL;
+  /* Mixed string/number concatenation needs an exact sizing pass. Numbers
+   * render through the same MLuaValueToStr as table.concat/tostring. */
+  for (i = 0; i < count; i++) {
+    MLuaValue v = L->EvalStack[L->EvalTop - count + i];
+    Size partLen;
+    if (IsString(v))
+      partLen = MLuaStringLen(v);
+    else if (IsShortStr(v))
+      partLen = MLuaShortStrLen(v);
+    else {
+      char numBuf[40];
+      partLen = MLuaValueToStr(L, v, numBuf, sizeof(numBuf));
     }
+    if (partLen > (Size)MLUA_STR_LEN_MASK - totalLen)
+      goto too_long;
+    totalLen += partLen;
+  }
+
+  buffer = MLuaStringBuilderBegin(L, &builder, totalLen);
+  if (!buffer) {
+    return MLUA_NIL;
   }
 
   /* Copy strings into buffer */
-  p = buffer;
+  p = (U8 *)buffer;
   for (i = 0; i < count; i++) {
     MLuaValue v = L->EvalStack[L->EvalTop - count + i];
+    const char *part;
+    Size partLen;
     if (IsString(v)) {
-      const char *s = MLuaStringData(v);
-      Size len = MLuaStringLen(v);
-      MemCpy(p, s, len);
-      p += len;
+      MLuaStringHeader *sh = MLUA_STRHEADER((MLuaGCHeader *)GetPtr(v));
+      part = MLUA_STRDATA(sh);
+      partLen = MLuaStrHeaderLen(sh);
+      MemCpy(p, part, partLen);
+      if (i == 0) {
+        hash = sh->Hash;
+        ascii = MLuaStrHeaderAscii(sh);
+        p += partLen;
+        continue;
+      }
     } else if (IsShortStr(v)) {
-      const char *s = MLuaStringData(v);
-      Size len = MLuaShortStrLen(v);
-      MemCpy(p, s, len);
-      p += len;
+      part = MLuaStringData(v);
+      partLen = MLuaShortStrLen(v);
+      MemCpy(p, part, partLen);
     } else {
       /* Number (int or float): same renderer as the length pass */
       char numBuf[40];
-      Size numLen = MLuaValueToStr(L, v, numBuf, sizeof(numBuf));
-      MemCpy(p, numBuf, numLen);
-      p += numLen;
+      partLen = MLuaValueToStr(L, v, numBuf, sizeof(numBuf));
+      MemCpy(p, numBuf, partLen);
+      part = (const char *)p;
     }
+    {
+      Size j;
+      for (j = 0; j < partLen; j++) {
+        U8 c = (U8)p[j];
+        hash = MLuaStringHashByte(hash, c);
+        if (c & 0x80U)
+          ascii = FALSE;
+      }
+    }
+    p += partLen;
   }
-  *p = '\0';
+  return MLuaStringBuilderFinishHashed(L, &builder, hash, ascii);
 
-  /* Create interned string */
-  {
-    MLuaValue result =
-        MLuaStringNew(L, (const char *)buffer, (Size)(p - buffer));
-    /* Note: buffer was allocated on heap - in a real impl we'd free it or use
-     * stack */
-    return result;
-  }
+too_long:
+  L->ErrorMsg = "string too long";
+  return MLUA_NIL;
 }
 
 /* ========================================================================== */
@@ -1078,7 +1093,7 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
       MLuaValue a = STACK_POP();
       MLuaValue result;
       if (IsInlineInt(a) && IsInlineInt(b)) {
-        I32 r = GetInt(a) + GetInt(b);
+        I32 r = MLuaI32Add(GetInt(a), GetInt(b));
         if (r >= MLUA_INLINE_INT_MIN && r <= MLUA_INLINE_INT_MAX) {
           LOCAL_SET(slot, MakeInt(r));
           VM_BREAK;
@@ -1087,8 +1102,9 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
 #if MLUA_PTR_SIZE == 8
       if (IsDouble(a) && IsDouble(b)) {
         double r = GetDouble(a) + GetDouble(b);
-        if (r == (double)(I32)r) {
-          LOCAL_SET(slot, MakeInt((I32)r));
+        I32 i;
+        if (MLuaDoubleToI32Exact(r, &i)) {
+          LOCAL_SET(slot, MakeInt(i));
         } else {
           LOCAL_SET(slot, MakeDouble(r));
         }
@@ -1309,9 +1325,9 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
       if (IsInlineInt(a) && IsInlineInt(b)) {
         I32 ia = GetInt(a);
         I32 ib = GetInt(b);
-        I32 r = (op == OP_ADD)   ? ia + ib
-                : (op == OP_SUB) ? ia - ib
-                                 : ia * ib;
+        I32 r = (op == OP_ADD)   ? MLuaI32Add(ia, ib)
+                : (op == OP_SUB) ? MLuaI32Sub(ia, ib)
+                                 : MLuaI32Mul(ia, ib);
         if (r >= MLUA_INLINE_INT_MIN && r <= MLUA_INLINE_INT_MAX) {
           STACK_PUSH(MakeInt(r));
           VM_BREAK;
@@ -1328,8 +1344,9 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
         double r = (op == OP_ADD)   ? da + db
                    : (op == OP_SUB) ? da - db
                                     : da * db;
-        if (r == (double)(I32)r) {
-          STACK_PUSH(MakeInt((I32)r));
+        I32 i;
+        if (MLuaDoubleToI32Exact(r, &i)) {
+          STACK_PUSH(MakeInt(i));
         } else {
           STACK_PUSH(MakeDouble(r));
         }
@@ -1555,7 +1572,7 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
 
       /* Increment index (one boxing per step; the same value feeds the
        * local and, when the loop continues, the pushed index) */
-      idx += step;
+      idx = MLuaI32Add(idx, step);
       {
         MLuaValue nv = MLuaMakeInt(L, idx);
         VM_CHECK_NIL(nv); /* 32-bit boxing can hit out-of-memory */
@@ -1807,7 +1824,7 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
       }
 
       childProto = proto->Protos[protoIdx];
-      newCl = MLuaClosureNew(L, childProto, (U8)childProto->UpvaluesSize);
+      newCl = MLuaClosureNew(L, childProto, childProto->UpvaluesSize);
       if (!newCl) {
         VM_FAIL(L, MLUA_ERRMEM, "out of memory");
       }
@@ -1986,18 +2003,40 @@ static MLuaStatus RunVM(MLuaState *L, Size baseFrame) {
 /* ==========================================================================
  */
 
+static Bool ValidateNativeCounts(MLuaState *L, int nargs, int nresults) {
+  if (nargs < 0) {
+    L->ErrorMsg = "negative argument count";
+    return FALSE;
+  }
+  if (nresults < MLUA_MULTRET) {
+    L->ErrorMsg = "invalid result count";
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static Bool ValidateNativeCall(MLuaState *L, int nargs, int nresults,
+                               Size *funcPos) {
+  Size need;
+  if (!ValidateNativeCounts(L, nargs, nresults)) {
+    return FALSE;
+  }
+  if (!MLuaSizeAdd((Size)nargs, 1, &need) || L->EvalTop < need) {
+    L->ErrorMsg = "not enough values on the stack";
+    return FALSE;
+  }
+  *funcPos = L->EvalTop - need;
+  return TRUE;
+}
+
 MLuaStatus MLuaCall(MLuaState *L, int nargs, int nresults) {
   MLuaValue func;
   Size funcPos;
 
-  UNUSED(nresults);
-
-  if (L->EvalTop < (Size)(nargs + 1)) {
-    L->ErrorMsg = "not enough values on the stack";
+  if (!ValidateNativeCall(L, nargs, nresults, &funcPos)) {
     return MLUA_ERRRUN;
   }
 
-  funcPos = L->EvalTop - nargs - 1;
   func = L->EvalStack[funcPos];
 
   if (IsLightFunc(func)) {
@@ -2008,11 +2047,13 @@ MLuaStatus MLuaCall(MLuaState *L, int nargs, int nresults) {
       Size win = L->ArgsTop;
       Size savedArgsBase = L->ArgsBase;
       Size savedArgsCount = L->ArgsCount;
+      Size argEnd;
       Bool savedInC = L->InCCall;
       int results;
       int i;
 
-      if (win + (Size)nargs > L->ArgsSize) {
+      if (!MLuaSizeAdd(win, (Size)nargs, &argEnd) ||
+          argEnd > L->ArgsSize) {
         L->ErrorMsg = "argument stack overflow";
         return MLUA_ERRRUN;
       }
@@ -2022,7 +2063,7 @@ MLuaStatus MLuaCall(MLuaState *L, int nargs, int nresults) {
       L->EvalTop = funcPos;
       L->ArgsBase = win;
       L->ArgsCount = (Size)nargs;
-      L->ArgsTop = win + (Size)nargs;
+      L->ArgsTop = argEnd;
 
       L->InCCall = TRUE;
       results = cfunc(L);
@@ -2035,7 +2076,8 @@ MLuaStatus MLuaCall(MLuaState *L, int nargs, int nresults) {
       if (results < 0) {
         return MLUA_ERRRUN; /* ErrorMsg set by the C function */
       }
-      if (L->EvalTop - funcPos < (Size)results) {
+      if (L->EvalTop < funcPos ||
+          (Size)results > L->EvalTop - funcPos) {
         L->ErrorMsg = "stack overflow";
         return MLUA_ERRRUN;
       }
@@ -2112,9 +2154,22 @@ MLuaStatus MLuaRunSuspended(MLuaState *L) {
 MLuaStatus MLuaExecute(MLuaState *L, MLuaClosure *cl, int nargs,
                        int nresults) {
   int i;
+  Size need;
 
+  if (!ValidateNativeCounts(L, nargs, nresults)) {
+    return MLUA_ERRRUN;
+  }
   if (!cl || !cl->Proto) {
     L->ErrorMsg = "attempt to execute an invalid closure";
+    return MLUA_ERRRUN;
+  }
+  if ((Size)nargs > L->ArgsCount) {
+    L->ErrorMsg = "not enough arguments to execute";
+    return MLUA_ERRRUN;
+  }
+  if (!MLuaSizeAdd((Size)nargs, 1, &need) || L->EvalTop > L->EvalStackSize ||
+      need > L->EvalStackSize - L->EvalTop) {
+    L->ErrorMsg = "stack overflow";
     return MLUA_ERRRUN;
   }
 
@@ -2132,16 +2187,20 @@ MLuaStatus MLuaPCall(MLuaState *L, int nargs, int nresults, int errfunc) {
    * Note: Full implementation would use setjmp/longjmp, but we avoid
    * those for freestanding environments. Instead, we check return codes.
    */
-  Size savedEvalTop = L->EvalTop;
+  Size funcPos;
   MLuaStatus status;
 
   UNUSED(errfunc);
+
+  if (!ValidateNativeCall(L, nargs, nresults, &funcPos)) {
+    return MLUA_ERRRUN;
+  }
 
   status = MLuaCall(L, nargs, nresults);
 
   if (status != MLUA_OK) {
     /* Restore EvalStack to saved position (minus func and args) */
-    L->EvalTop = savedEvalTop - nargs - 1;
+    L->EvalTop = funcPos;
     /* Push error message if available */
     if (L->ErrorMsg) {
       STACK_PUSH(MLuaStringNew(L, L->ErrorMsg, StrLen(L->ErrorMsg)));
@@ -2159,12 +2218,19 @@ MLuaStatus MLuaDoString(MLuaState *L, const char *source, Size len,
   MLuaProto *proto;
   MLuaClosure *cl;
 
+  if (!source) {
+    if (len != 0) {
+      L->ErrorMsg = "invalid source buffer";
+      return MLUA_ERRRUN;
+    }
+    source = "";
+  }
+
   /* Parse and compile */
   proto = MLuaParse(L, source, len, name);
   if (!proto) {
     return MLUA_ERRRUN;
   }
-
   /* Create closure */
   cl = MLuaClosureNew(L, proto, 0);
   if (!cl) {
@@ -2180,13 +2246,21 @@ MLuaStatus MLuaLoadString(MLuaState *L, const char *source, Size len,
   MLuaProto *proto;
   MLuaClosure *cl;
 
+  if (!source) {
+    if (len != 0) {
+      L->ErrorMsg = "invalid source buffer";
+      MLuaPush(L, MLuaStringNew(L, L->ErrorMsg, StrLen(L->ErrorMsg)));
+      return MLUA_ERRRUN;
+    }
+    source = "";
+  }
+
   /* Parse and compile */
   proto = MLuaParse(L, source, len, name);
   if (!proto) {
     MLuaPush(L, MLuaStringNew(L, "compile error", 13));
     return MLUA_ERRRUN;
   }
-
   /* Create closure */
   cl = MLuaClosureNew(L, proto, 0);
   if (!cl) {
@@ -2242,6 +2316,12 @@ MLuaStatus MLuaDoBytecode(MLuaState *L, const char *data, Size len,
 
 MLuaStatus MLuaLoadBuffer(MLuaState *L, const char *data, Size len,
                           const char *name) {
+  if (!data && len != 0) {
+    L->ErrorMsg = "invalid input buffer";
+    MLuaPush(L, MLuaStringNew(L, L->ErrorMsg, StrLen(L->ErrorMsg)));
+    return MLUA_ERRRUN;
+  }
+  if (!data) data = "";
   if (IS_BYTECODE(data, len)) {
     return MLuaLoadBytecode(L, data, len, name);
   }
@@ -2257,6 +2337,11 @@ MLuaStatus MLuaLoadBuffer(MLuaState *L, const char *data, Size len,
 
 MLuaStatus MLuaDoBuffer(MLuaState *L, const char *data, Size len,
                         const char *name) {
+  if (!data && len != 0) {
+    L->ErrorMsg = "invalid input buffer";
+    return MLUA_ERRRUN;
+  }
+  if (!data) data = "";
   if (IS_BYTECODE(data, len)) {
     return MLuaDoBytecode(L, data, len, name);
   }
@@ -2282,8 +2367,16 @@ MLuaValue MLuaRegisterCFunc(MLuaState *L, MLuaCFunction func) {
 
   /* Check if we need to grow the light function array */
   if (L->LightFuncCount >= L->LightFuncCap) {
-    newCap = L->LightFuncCap == 0 ? 16 : L->LightFuncCap * 2;
-    newFuncs = (void **)MLuaAlloc(L, newCap * sizeof(void *));
+    Size bytes;
+    if (L->LightFuncCap == 0) {
+      newCap = 16;
+    } else if (!MLuaSizeMul(L->LightFuncCap, 2, &newCap)) {
+      return MLUA_NIL;
+    }
+    if (!MLuaSizeMul(newCap, sizeof(void *), &bytes)) {
+      return MLUA_NIL;
+    }
+    newFuncs = (void **)MLuaAlloc(L, bytes);
     if (!newFuncs) {
       return MLUA_NIL;
     }

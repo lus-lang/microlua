@@ -90,7 +90,8 @@ Bool MLuaStrToInt(const char *s, Size len, int base, I64 *out);
  * @param nargs   Number of arguments
  * @param buf     Output buffer
  * @param bufLen  Buffer size
- * @return        Number of characters written
+ * @return        Required character count, even when the buffer is smaller;
+ *                pass NULL/0 to measure, (Size)-1 on size overflow.
  */
 Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
                 int nargs, char *buf, Size bufLen);

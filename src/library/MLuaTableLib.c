@@ -40,6 +40,7 @@ static int TableConcat(MLuaState *L) {
   Size k;
   Size totalLen = 0;
   Size bufpos = 0;
+  MLuaStringBuilder builder;
   char *buf;
   int top = MLuaGetTop(L);
 
@@ -66,19 +67,24 @@ static int TableConcat(MLuaState *L) {
   /*
    * First pass: compute the exact length (element bytes plus one separator
    * between each pair). A fixed stack buffer used to live here and silently
-   * truncated at 4 KB; size a heap buffer exactly instead.
+   * truncated at 4 KB; build the exact-size final string instead.
    */
   for (k = (Size)startI; k <= (Size)j; k++) {
     MLuaValue v = MLuaTableGet(L, tbl, MakeInt((I32)k));
     if (IsAnyString(v)) {
-      totalLen += MLuaStringLen(v);
+      if (!MLuaSizeAdd(totalLen, MLuaStringLen(v), &totalLen))
+        goto too_large;
     } else {
       char numBuf[CONCAT_NUM_BUF];
-      totalLen += ConcatElemToStr(L, v, numBuf);
+      if (!MLuaSizeAdd(totalLen, ConcatElemToStr(L, v, numBuf), &totalLen))
+        goto too_large;
     }
   }
   if (j >= startI) {
-    totalLen += (Size)(j - startI) * seplen; /* separators BETWEEN elements */
+    Size separators;
+    if (!MLuaSizeMul((Size)(j - startI), seplen, &separators) ||
+        !MLuaSizeAdd(totalLen, separators, &totalLen))
+      goto too_large;
   }
 
   if (totalLen == 0) {
@@ -114,9 +120,8 @@ static int TableConcat(MLuaState *L) {
     }
   }
 
-  buf = (char *)MLuaAllocNC(L, totalLen);
+  buf = MLuaStringBuilderBegin(L, &builder, totalLen);
   if (!buf) {
-    L->ErrorMsg = "out of memory";
     return -1;
   }
 
@@ -161,13 +166,17 @@ static int TableConcat(MLuaState *L) {
   }
 
   {
-    MLuaValue res = MLuaStringNew(L, buf, bufpos);
+    MLuaValue res = MLuaStringBuilderFinish(L, &builder);
     if (IsNil(res)) {
       return -1; /* ErrorMsg set by the failed creation */
     }
     MLuaPush(L, res);
   }
   return 1;
+
+too_large:
+  L->ErrorMsg = "string too long";
+  return -1;
 }
 
 /* ========================================================================== */

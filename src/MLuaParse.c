@@ -4,6 +4,7 @@
  */
 
 #include "MLuaParse.h"
+#include "MLuaVerify.h"
 #include "MLuaString.h"
 
 /* ========================================================================== */
@@ -141,11 +142,22 @@ static void AddLocal(MLuaParser *p, const char *name, Size len) {
 
   /* Grow locals array if needed */
   if (fs->LocalsSize >= fs->LocalsCap) {
-    Size newCap = (fs->LocalsCap == 0) ? 8 : fs->LocalsCap * 2;
+    Size newCap;
     /* IMPORTANT: Use actual struct element size, not sum of fields */
     /* The struct has padding for alignment! */
     Size elemSize = sizeof(fs->Locals[0]);
-    Size allocSize = newCap * elemSize;
+    Size allocSize;
+    Size copySize;
+    if (fs->LocalsCap == 0) {
+      newCap = 8;
+    } else if (!MLuaSizeMul(fs->LocalsCap, 2, &newCap)) {
+      Error(p, "too many local variables");
+      return;
+    }
+    if (!MLuaSizeMul(newCap, elemSize, &allocSize)) {
+      Error(p, "too many local variables");
+      return;
+    }
     void *mem = MLuaAlloc(p->L, allocSize);
     if (!mem) {
       Error(p, "out of memory");
@@ -153,7 +165,10 @@ static void AddLocal(MLuaParser *p, const char *name, Size len) {
     }
     /* Simple realloc simulation */
     if (fs->Locals) {
-      Size copySize = fs->LocalsSize * elemSize;
+      if (!MLuaSizeMul(fs->LocalsSize, elemSize, &copySize)) {
+        Error(p, "too many local variables");
+        return;
+      }
       MemCpy(mem, fs->Locals, copySize);
     }
     fs->Locals = mem;
@@ -190,15 +205,33 @@ static Bool IsCapturedLocal(MLuaFuncState *fs, int slot) {
 
 static Bool GrowScopeStack(MLuaParser *p) {
   MLuaFuncState *fs = p->FS;
-  Size newCap = (fs->ScopeCap == 0) ? 8 : fs->ScopeCap * 2;
-  void *mem = MLuaAlloc(p->L, newCap * sizeof(fs->Scopes[0]));
+  Size newCap;
+  Size bytes;
+  Size copyBytes;
+  void *mem;
+
+  if (fs->ScopeCap == 0) {
+    newCap = 8;
+  } else if (!MLuaSizeMul(fs->ScopeCap, 2, &newCap)) {
+    Error(p, "scope nesting too deep");
+    return FALSE;
+  }
+  if (!MLuaSizeMul(newCap, sizeof(fs->Scopes[0]), &bytes)) {
+    Error(p, "scope nesting too deep");
+    return FALSE;
+  }
+  mem = MLuaAlloc(p->L, bytes);
 
   if (!mem) {
     Error(p, "out of memory");
     return FALSE;
   }
   if (fs->Scopes) {
-    MemCpy(mem, fs->Scopes, fs->ScopeTop * sizeof(fs->Scopes[0]));
+    if (!MLuaSizeMul(fs->ScopeTop, sizeof(fs->Scopes[0]), &copyBytes)) {
+      Error(p, "scope nesting too deep");
+      return FALSE;
+    }
+    MemCpy(mem, fs->Scopes, copyBytes);
   }
   fs->Scopes = mem;
   fs->ScopeCap = newCap;
@@ -310,15 +343,32 @@ static int AddUpval(MLuaParser *p, MLuaFuncState *fs, const char *name,
   }
 
   if (fs->UpvalsSize >= fs->UpvalsCap) {
-    Size newCap = (fs->UpvalsCap == 0) ? 4 : fs->UpvalsCap * 2;
+    Size newCap;
     Size elemSize = sizeof(fs->Upvals[0]);
-    void *mem = MLuaAlloc(p->L, newCap * elemSize);
+    Size bytes;
+    Size copyBytes;
+    void *mem;
+    if (fs->UpvalsCap == 0) {
+      newCap = 4;
+    } else if (!MLuaSizeMul(fs->UpvalsCap, 2, &newCap)) {
+      Error(p, "too many upvalues");
+      return -1;
+    }
+    if (!MLuaSizeMul(newCap, elemSize, &bytes)) {
+      Error(p, "too many upvalues");
+      return -1;
+    }
+    mem = MLuaAlloc(p->L, bytes);
     if (!mem) {
       Error(p, "out of memory");
       return -1;
     }
     if (fs->Upvals) {
-      MemCpy(mem, fs->Upvals, fs->UpvalsSize * elemSize);
+      if (!MLuaSizeMul(fs->UpvalsSize, elemSize, &copyBytes)) {
+        Error(p, "too many upvalues");
+        return -1;
+      }
+      MemCpy(mem, fs->Upvals, copyBytes);
     }
     fs->Upvals = mem;
     fs->UpvalsCap = newCap;
@@ -541,14 +591,31 @@ static void PushPatch(MLuaParser *p, MLuaFwdJump j, Bool isBreak) {
   MLuaFuncState *fs = p->FS;
 
   if (fs->PatchTop >= fs->PatchCap) {
-    Size newCap = (fs->PatchCap == 0) ? 8 : fs->PatchCap * 2;
-    void *mem = MLuaAlloc(p->L, newCap * sizeof(MLuaFwdJump));
+    Size newCap;
+    Size bytes;
+    Size copyBytes;
+    void *mem;
+    if (fs->PatchCap == 0) {
+      newCap = 8;
+    } else if (!MLuaSizeMul(fs->PatchCap, 2, &newCap)) {
+      Error(p, "too many pending jumps");
+      return;
+    }
+    if (!MLuaSizeMul(newCap, sizeof(MLuaFwdJump), &bytes)) {
+      Error(p, "too many pending jumps");
+      return;
+    }
+    mem = MLuaAlloc(p->L, bytes);
     if (!mem) {
       Error(p, "out of memory");
       return;
     }
     if (fs->PatchStack) {
-      MemCpy(mem, fs->PatchStack, fs->PatchTop * sizeof(MLuaFwdJump));
+      if (!MLuaSizeMul(fs->PatchTop, sizeof(MLuaFwdJump), &copyBytes)) {
+        Error(p, "too many pending jumps");
+        return;
+      }
+      MemCpy(mem, fs->PatchStack, copyBytes);
     }
     fs->PatchStack = mem;
     fs->PatchCap = newCap;
@@ -935,13 +1002,13 @@ static Bool TryFoldBinaryInt(MLuaParser *p, MLuaOpCode binOp) {
 
   switch (binOp) {
   case OP_ADD:
-    r = (I32)((U32)a + (U32)b);
+    r = MLuaI32Add(a, b);
     break;
   case OP_SUB:
-    r = (I32)((U32)a - (U32)b);
+    r = MLuaI32Sub(a, b);
     break;
   case OP_MUL:
-    r = (I32)((U32)a * (U32)b);
+    r = MLuaI32Mul(a, b);
     break;
   default: /* OP_MOD */
     if (a < 0 || b <= 0) {
@@ -973,7 +1040,7 @@ static Bool TryFoldUnaryMinus(MLuaParser *p) {
   proto->CodeSize = last;
   fs->LastInstrPos = (Size)-1;
   fs->PrevInstrPos = (Size)-1;
-  EmitIntLiteral(p, (I32)(0U - (U32)v));
+  EmitIntLiteral(p, MLuaI32Neg(v));
   return TRUE;
 }
 #else
@@ -1072,14 +1139,15 @@ static void ParsePrefix(MLuaParser *p) {
   case TK_NUMBER: {
     double num = p->Lex.Token.Value.Number;
     Bool isFloat = p->Lex.Token.NumberIsFloat;
+    I32 intNum;
     Advance(p);
 
-    if (!isFloat && num == (double)(I32)num) {
+    if (!isFloat && MLuaDoubleToI32Exact(num, &intNum)) {
       /* Integer literal */
-      if ((I32)num >= -128 && (I32)num <= 127) {
-        MLuaEmitOpB(fs, OP_LOADINT, (U8)(I8)(I32)num);
+      if (intNum >= -128 && intNum <= 127) {
+        MLuaEmitOpB(fs, OP_LOADINT, (U8)(I8)intNum);
       } else {
-        int k = MLuaAddConstant(fs, MLuaMakeInt(p->L, (I32)num));
+        int k = MLuaAddConstant(fs, MLuaMakeInt(p->L, intNum));
         MLuaEmitOpB(fs, OP_LOADK, (U8)k);
       }
     } else {
@@ -2083,6 +2151,7 @@ static void ParseFor(MLuaParser *p) {
       /* A call like pairs(t): normalize to exactly 3 values (f, s, v) and
        * store them in reverse order. Stack has [f, s, v] with v on top. */
       MLuaEmitOpB(fs, OP_ADJUST, 3);
+      StackPush(p, 2); /* The call's one logical slot becomes f, s, v. */
       MLuaEmitOpB(fs, OP_SETLOCAL, iterSlot + 2); /* Store v (control) */
       StackPop(p, 1);
       MLuaEmitOpB(fs, OP_SETLOCAL, iterSlot + 1); /* Store s (state) */
@@ -2311,9 +2380,10 @@ static void ParseFunction(MLuaParser *p) {
     /* Set field: Stack has [table, closure]. SETTABLE leaves the table
      * (constructors rely on that), so drop it explicitly. */
     MLuaEmitOpB(fs, OP_LOADK, (U8)(U16)fieldK);
+    StackPush(p, 1);
     MLuaEmitOp(fs, OP_SWAP);
     MLuaEmitOp(fs, OP_SETTABLE_POP);
-    StackPop(p, 2);
+    StackPop(p, 3);
   } else {
     /* Simple global function */
     baseK = MLuaAddStringK(fs, baseName, baseNameLen);
@@ -2427,8 +2497,13 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
   /* Copy compile-time upvalue descriptors into the prototype */
   if (fs.UpvalsSize > 0) {
     Size i;
-    proto->Upvalues =
-        (MLuaUpvalDesc *)MLuaAlloc(p->L, fs.UpvalsSize * sizeof(MLuaUpvalDesc));
+    Size bytes;
+    if (!MLuaSizeMul(fs.UpvalsSize, sizeof(MLuaUpvalDesc), &bytes)) {
+      Error(p, "too many upvalues");
+      p->FS = outerFS;
+      return -1;
+    }
+    proto->Upvalues = (MLuaUpvalDesc *)MLuaAlloc(p->L, bytes);
     if (!proto->Upvalues) {
       Error(p, "out of memory");
       p->FS = outerFS;
@@ -2450,9 +2525,16 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
 
   /* Grow protos array if needed */
   {
-    Size newSize = outerFS->Proto->ProtosSize + 1;
-    MLuaProto **newProtos =
-        (MLuaProto **)MLuaAlloc(p->L, newSize * sizeof(MLuaProto *));
+    Size newSize;
+    Size bytes;
+    MLuaProto **newProtos;
+    if (!MLuaSizeAdd(outerFS->Proto->ProtosSize, 1, &newSize) ||
+        !MLuaSizeMul(newSize, sizeof(MLuaProto *), &bytes)) {
+      Error(p, "too many nested functions");
+      p->FS = outerFS;
+      return -1;
+    }
+    newProtos = (MLuaProto **)MLuaAlloc(p->L, bytes);
     if (!newProtos) {
       Error(p, "out of memory");
       p->FS = outerFS;
@@ -2971,6 +3053,10 @@ MLuaProto *MLuaParse(MLuaState *L, const char *source, Size len,
 
   if (error) {
     L->ErrorMsg = error;
+    return NULL;
+  }
+
+  if (!MLuaVerifyParsedProto(L, proto)) {
     return NULL;
   }
 

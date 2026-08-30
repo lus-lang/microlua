@@ -171,7 +171,7 @@ typedef enum {
 /* ========================================================================== */
 
 /*
- * Get the byte size of an instruction (1, 2, or 3 bytes)
+ * Get the byte size of an instruction (exactly 1 or 2 bytes; 0 is invalid)
  */
 Size MLuaOpSize(MLuaOpCode op);
 

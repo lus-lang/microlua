@@ -20,6 +20,9 @@
 #define BC_NUMBER_SIZE 8
 
 static Size DumpByte(char *buf, Size pos, Size cap, U8 b) {
+  if (pos == (Size)-1) {
+    return pos;
+  }
   if (buf && pos < cap) {
     buf[pos] = (char)b;
   }
@@ -27,11 +30,15 @@ static Size DumpByte(char *buf, Size pos, Size cap, U8 b) {
 }
 
 static Size DumpBytes(char *buf, Size pos, Size cap, const U8 *data, Size len) {
-  Size i;
-  for (i = 0; i < len; i++) {
-    pos = DumpByte(buf, pos, cap, data[i]);
+  Size end;
+  if (buf && pos < cap) {
+    Size writable = MIN(len, cap - pos);
+    MemCpy(buf + pos, data, writable);
   }
-  return pos;
+  if (!MLuaSizeAdd(pos, len, &end)) {
+    return (Size)-1;
+  }
+  return end;
 }
 
 static Size DumpU32(char *buf, Size pos, Size cap, U32 val, int endian) {

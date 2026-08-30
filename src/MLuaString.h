@@ -28,6 +28,13 @@ typedef struct {
                * char data[length + 1]. */
 } MLuaStringHeader;
 
+typedef struct {
+  MLuaGCHeader *Object;
+  char *Data;
+  Size Length;
+  char Short[MLUA_SHORTSTR_MAX + 1];
+} MLuaStringBuilder;
+
 /*
  * Bit 31 of Length caches "every byte < 0x80". Codepoint-indexed operations
  * (string.byte/sub positions) collapse to direct byte offsets on ASCII
@@ -39,6 +46,17 @@ typedef struct {
  */
 #define MLUA_STR_LEN_MASK 0x7FFFFFFFU
 #define MLUA_STR_ASCII_BIT 0x80000000U
+#define MLUA_STRING_HASH_BASIS 2166136261U
+
+/* FNV-1a (or the size-oriented port alternative) is a left fold.  Keeping
+ * the one-byte step here lets callers that are already writing output extend
+ * an existing string hash without making another pass over the bytes. */
+#if MLUA_HASH_SHIFT_XOR
+#define MLuaStringHashByte(h, c)                                               \
+  ((h) ^ (((h) << 5) + ((h) >> 2) + (U32)(U8)(c)))
+#else
+#define MLuaStringHashByte(h, c) (((h) ^ (U32)(U8)(c)) * 16777619U)
+#endif
 
 #define MLuaStrHeaderLen(sh) ((Size)((sh)->Length & MLUA_STR_LEN_MASK))
 #define MLuaStrHeaderAscii(sh) (((sh)->Length & MLUA_STR_ASCII_BIT) != 0)
@@ -86,6 +104,16 @@ Bool MLuaStringTableInit(MLuaState *L);
  * @return     MLuaValue containing the string, or MLUA_NIL on error
  */
 MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len);
+
+/* Allocate the final exact-size interned string object before writing its
+ * bytes. No allocation or Lua call may occur between begin and finish. */
+char *MLuaStringBuilderBegin(MLuaState *L, MLuaStringBuilder *builder,
+                             Size len);
+MLuaValue MLuaStringBuilderFinish(MLuaState *L,
+                                  MLuaStringBuilder *builder);
+MLuaValue MLuaStringBuilderFinishHashed(MLuaState *L,
+                                        MLuaStringBuilder *builder, U32 hash,
+                                        Bool ascii);
 
 /*
  * Create a short inline string (up to MLUA_SHORTSTR_MAX bytes).

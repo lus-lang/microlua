@@ -34,12 +34,18 @@ MLuaState *MLuaNewConstrainedState(void *memory, Size size);
  * Uses provided allocator for all memory operations.
  *
  * @param ctx       User context passed to allocator functions
- * @param allocFn   Function to allocate memory
+ * @param allocFn   Function to allocate memory; returned pointers must be
+ *                  aligned to MLUA_ALIGNMENT (ordinary malloc satisfies this)
  * @param freeFn    Function to free memory
  * @return          Pointer to initialized state, or NULL on failure
  */
 MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
                               MLuaFreeFunc freeFn);
+
+/* Destroy a runtime state. Constrained states remain caller-owned. Vector
+ * states release every allocation when a free function was supplied; with a
+ * NULL free function the allocator continues to own its backing arena. */
+void MLuaFreeState(MLuaState *L);
 
 /*
  * Legacy alias for constrained state initialization.
@@ -52,7 +58,7 @@ MLuaState *MLuaNewVectorState(void *ctx, MLuaAllocFunc allocFn,
 Size MLuaMemoryUsed(MLuaState *L);
 
 /*
- * Get peak constrained-heap usage since state creation.
+ * Get peak live heap usage since state creation.
  */
 Size MLuaMemoryPeak(MLuaState *L);
 
@@ -99,8 +105,8 @@ typedef struct {
 
 /*
  * Collect a diagnostic memory snapshot. Object counts and bytes describe the
- * currently walkable constrained heap. Allocation counters are non-zero only
- * in builds compiled with MLUA_MEMORY_DIAGNOSTICS.
+ * currently live heap. Allocation counters are non-zero only in builds
+ * compiled with MLUA_MEMORY_DIAGNOSTICS.
  */
 void MLuaGetMemoryStats(MLuaState *L, MLuaMemoryStats *out);
 
@@ -128,6 +134,15 @@ void *MLuaAlloc(MLuaState *L, Size size);
  * heap walk reads headers, never padding).
  */
 void *MLuaAllocNC(MLuaState *L, Size size);
+
+/* Short-lived internal workspace can checkpoint and rewind the constrained
+ * bump heap.  Vector mode supplies the equivalent once its block tracker is
+ * active.  No live allocation may be made between the checkpoint and rewind. */
+Size MLuaAllocCheckpoint(MLuaState *L);
+void MLuaAllocRewind(MLuaState *L, Size checkpoint);
+
+/* Release one short-lived raw allocation immediately in vector mode. */
+void MLuaAllocRelease(MLuaState *L, void *payload);
 
 /*
  * Allocate a GC-managed object with header.
@@ -167,6 +182,9 @@ Size MLuaFirstObjOffset(MLuaState *L);
  * Compute the next collection threshold from current live/retained usage.
  */
 Size MLuaNextGCThreshold(MLuaState *L, Size used);
+
+/* Vector-mode sweep hook used by the non-moving collector. */
+void MLuaVectorSweep(MLuaState *L);
 
 /* ========================================================================== */
 /* Call Frames & Execution Contexts                                           */
@@ -237,11 +255,11 @@ typedef struct MLuaExecCtx {
 
 struct MLuaState {
   /* Memory Management */
-  U8 *HeapBase;  /* Start of heap memory (NULL for vector mode) */
-  Size HeapSize; /* Total heap size (for constrained mode) */
-  Size HeapTop;  /* Current bump pointer offset */
+  U8 *HeapBase;  /* Constrained base; vector allocation-list head */
+  Size HeapSize; /* Constrained capacity; vector retained native bytes */
+  Size HeapTop;  /* Constrained bump offset; vector live native bytes */
   Size HeapPeak; /* Highest HeapTop reached since state creation */
-  Size CarveEnd; /* End of the carved region (state struct + main's
+  Size CarveEnd; /* End/size of the carved region (state struct + main's
                   * exec arrays) = offset of the first heap OBJECT.
                   * Fixed at creation: the GC heap walks must not derive
                   * it from the Eval/Locals/Args/Frames sizes in L, which

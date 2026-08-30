@@ -71,6 +71,7 @@ microlua_sources = [
     'src/MLuaTable.c',
     'src/MLuaUTF8.c',
     'src/MLuaCode.c',
+    'src/MLuaVerify.c',
     'src/MLuaDump.c',
     'src/MLuaUndump.c',
     'src/MLuaFunc.c',
@@ -118,6 +119,18 @@ mlua_exe = executable('mlua', ['src/MLuaRepl.c', 'src/extensions/MLuaStdLib.c'],
     link_args: size_link_args,
     install: true
 )
+
+# Keep the native-memory profiler compiling as its diagnostic schema evolves.
+# It is a hosted utility (libc I/O), not part of the freestanding library.
+if compiler_enabled
+    executable('mlua_memory_runner_smoke', 'bench/memory/mlua_memory_runner.c',
+        include_directories: microlua_inc,
+        link_with: microlua_lib,
+        dependencies: m_dep,
+        c_args: repl_c_args,
+        build_by_default: true
+    )
+endif
 
 # Tests
 subdir('tests')

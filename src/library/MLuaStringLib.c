@@ -117,13 +117,23 @@ static int StringByte(MLuaState *L) {
 
 static int StringChar(MLuaState *L) {
   int top = MLuaGetTop(L);
-  char buf[1024]; /* up to 256 codepoints x 4 UTF-8 bytes */
+  MLuaStringBuilder builder;
+  char tmp[4];
+  char *buf;
+  Size total = 0;
   Size pos = 0;
   int i;
 
-  if (top > 256) {
-    top = 256;
+  for (i = 0; i < top; i++) {
+    Size n = MLuaUTF8Encode((U32)MLuaGetIntVal(MLuaGetStack(L, i + 1)), tmp);
+    if (!MLuaSizeAdd(total, n, &total)) {
+      L->ErrorMsg = "string too long";
+      return -1;
+    }
   }
+  buf = MLuaStringBuilderBegin(L, &builder, total);
+  if (!buf)
+    return -1;
 
   /* Unicode-aware: arguments are CODEPOINTS, encoded as UTF-8 */
   for (i = 0; i < top; i++) {
@@ -132,7 +142,7 @@ static int StringChar(MLuaState *L) {
     pos += MLuaUTF8Encode(cp, buf + pos);
   }
 
-  return PushBuiltString(L, MLuaStringNew(L, buf, pos));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -143,6 +153,7 @@ static int StringChar(MLuaState *L) {
 static int StringDump(MLuaState *L) {
   MLuaValue func = MLuaGetStack(L, 1);
   Size size;
+  MLuaStringBuilder builder;
   char *buf;
 
   size = MLuaDumpFunction(L, func, NULL, 0);
@@ -151,16 +162,24 @@ static int StringDump(MLuaState *L) {
     MLuaPush(L, MLuaStringNew(L, "cannot dump C functions", 23));
     return 2;
   }
+  if (size == (Size)-1) {
+    MLuaPush(L, MLUA_NIL);
+    MLuaPush(L, MLuaStringNew(L, "string too long", 15));
+    return 2;
+  }
 
-  buf = (char *)MLuaAllocNC(L, size);
+  buf = MLuaStringBuilderBegin(L, &builder, size);
   if (!buf) {
     MLuaPush(L, MLUA_NIL);
     MLuaPush(L, MLuaStringNew(L, "out of memory", 13));
     return 2;
   }
 
-  MLuaDumpFunction(L, func, buf, size);
-  return PushBuiltString(L, MLuaStringNew(L, buf, size));
+  if (MLuaDumpFunction(L, func, buf, size) != size) {
+    L->ErrorMsg = "dump size changed";
+    return -1;
+  }
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 #endif /* MLUA_ENABLE_DUMP */
 
@@ -179,8 +198,19 @@ typedef struct {
   const char *OpenCapStart;
   int NumCaptures;
   int CaptureDepth;
+  U32 Steps;
+  Size Depth;
   const char *Error;
 } MatchState;
+
+static Bool PatternStep(MatchState *ms) {
+  if (ms->Steps >= (U32)MLUA_PATTERN_MAX_STEPS) {
+    ms->Error = "pattern too complex";
+    return FALSE;
+  }
+  ms->Steps++;
+  return TRUE;
+}
 
 /* Check if character matches class c */
 static Bool MatchClass(char c, char cl) {
@@ -228,7 +258,9 @@ static Bool MatchClass(char c, char cl) {
 
 /* Match single pattern item against character */
 static Bool MatchSingle(MatchState *ms, const char *p, char c) {
-  UNUSED(ms);
+  if (!PatternStep(ms)) {
+    return FALSE;
+  }
   if (*p == '.')
     return TRUE; /* Matches any char */
   if (*p == '%') {
@@ -282,6 +314,7 @@ static Size PatItemLen(const char *p) {
 
 /* Forward declaration */
 static const char *PatMatch(MatchState *ms, const char *s, const char *p);
+static const char *PatMatchImpl(MatchState *ms, const char *s, const char *p);
 
 /* Match repeated pattern item */
 static const char *MatchRepeat(MatchState *ms, const char *s, const char *p,
@@ -293,7 +326,7 @@ static const char *MatchRepeat(MatchState *ms, const char *s, const char *p,
     /* Greedy: match as many as possible then backtrack */
     while (s + count < ms->SrcEnd && MatchSingle(ms, p, s[count]))
       count++;
-    while (count >= 0) {
+    for (;;) {
       m = PatMatch(ms, s + count, p + itemLen + 1);
       if (m)
         return m;
@@ -316,10 +349,14 @@ static const char *MatchRepeat(MatchState *ms, const char *s, const char *p,
 }
 
 /* Main pattern matching function */
-static const char *PatMatch(MatchState *ms, const char *s, const char *p) {
+static const char *PatMatchImpl(MatchState *ms, const char *s, const char *p) {
   while (p < ms->PatEnd) {
     Size itemLen = PatItemLen(p);
     char next = (p + itemLen < ms->PatEnd) ? p[itemLen] : '\0';
+
+    if (!PatternStep(ms)) {
+      return NULL;
+    }
 
     /* Handle anchors */
     if (*p == '$' && p + 1 == ms->PatEnd) {
@@ -387,6 +424,18 @@ static const char *PatMatch(MatchState *ms, const char *s, const char *p) {
     return NULL;
   }
   return s;
+}
+
+static const char *PatMatch(MatchState *ms, const char *s, const char *p) {
+  const char *result;
+  if (ms->Depth >= (Size)MLUA_PATTERN_MAX_DEPTH || !PatternStep(ms)) {
+    ms->Error = "pattern too complex";
+    return NULL;
+  }
+  ms->Depth++;
+  result = PatMatchImpl(ms, s, p);
+  ms->Depth--;
+  return result;
 }
 
 static int StringFind(MLuaState *L) {
@@ -476,6 +525,8 @@ static int StringFind(MLuaState *L) {
   ms.NumCaptures = 0;
   ms.CaptureDepth = 0;
   ms.OpenCapStart = NULL;
+  ms.Steps = 0;
+  ms.Depth = 0;
   ms.Error = NULL;
 
   /* Check for anchor */
@@ -542,24 +593,34 @@ static int StringFind(MLuaState *L) {
 static int StringFormat(MLuaState *L) {
   Size fmtlen;
   const char *fmt = GetStrArg(L, 1, &fmtlen);
-  char buf[MLUA_FORMAT_BUF_SIZE];
+  MLuaStringBuilder builder;
+  char *buf;
   int top = MLuaGetTop(L);
-  MLuaValue args[MLUA_FORMAT_MAX_ARGS];
-  int nargs = 0;
-  int i;
+  MLuaValue *args = top > 1 ? &L->Args[L->ArgsBase + 1] : NULL;
+  int nargs = top > 1 ? top - 1 : 0;
+  Size len;
+  Size written;
+  Size capacity;
 
   if (!fmt) {
     MLuaPush(L, MLuaStringNew(L, "", 0));
     return 1;
   }
 
-  /* Gather arguments */
-  for (i = 2; i <= top && nargs < MLUA_FORMAT_MAX_ARGS; i++) {
-    args[nargs++] = MLuaGetStack(L, i);
+  len = MLuaFormat(L, fmt, fmtlen, args, nargs, NULL, 0);
+  if (len == (Size)-1) return -1;
+  buf = MLuaStringBuilderBegin(L, &builder, len);
+  if (!buf) return -1;
+  if (!MLuaSizeAdd(len, 1, &capacity)) {
+    L->ErrorMsg = "format too large";
+    return -1;
   }
-
-  Size len = MLuaFormat(L, fmt, fmtlen, args, nargs, buf, sizeof(buf));
-  return PushBuiltString(L, MLuaStringNew(L, buf, len));
+  written = MLuaFormat(L, fmt, fmtlen, args, nargs, buf, capacity);
+  if (written != len) {
+    L->ErrorMsg = "format size changed";
+    return -1;
+  }
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -587,6 +648,7 @@ static int StringLen(MLuaState *L) {
 static int StringLower(MLuaState *L) {
   Size len;
   const char *s = GetStrArg(L, 1, &len);
+  MLuaStringBuilder builder;
   char *buf;
   Size i;
 
@@ -595,12 +657,11 @@ static int StringLower(MLuaState *L) {
     return 1;
   }
 
-  /* Heap scratch (no silent truncation); ASCII-only case mapping — full
+  /* Build the final interned object directly. ASCII-only case mapping — full
    * Unicode case tables are out of budget for a tiny runtime. UTF-8
    * continuation bytes are > 0x7F and pass through untouched. */
-  buf = (char *)MLuaAllocNC(L, len);
+  buf = MLuaStringBuilderBegin(L, &builder, len);
   if (!buf) {
-    L->ErrorMsg = "out of memory";
     return -1;
   }
 
@@ -613,7 +674,7 @@ static int StringLower(MLuaState *L) {
     }
   }
 
-  return PushBuiltString(L, MLuaStringNew(L, buf, len));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -654,6 +715,8 @@ static int StringMatch(MLuaState *L) {
   ms.NumCaptures = 0;
   ms.CaptureDepth = 0;
   ms.OpenCapStart = NULL;
+  ms.Steps = 0;
+  ms.Depth = 0;
   ms.Error = NULL;
 
   /* Check for anchor */
@@ -726,21 +789,44 @@ static int StringMatch(MLuaState *L) {
 /* string.pack                                                                */
 /* ========================================================================== */
 
+static Bool ParsePackCount(MLuaState *L, const char *fmt, Size fmtlen,
+                           Size *fi, Size *out) {
+  Size n = 0;
+  while (*fi < fmtlen && fmt[*fi] >= '0' && fmt[*fi] <= '9') {
+    Size digit = (Size)(fmt[*fi] - '0');
+    if (n > ((Size)-1 - digit) / 10) {
+      L->ErrorMsg = "format too large";
+      return FALSE;
+    }
+    n = n * 10 + digit;
+    (*fi)++;
+  }
+  *out = n;
+  return TRUE;
+}
+
+static Bool PackU64Value(MLuaState *L, MLuaValue value, U64 *out) {
+  double number;
+  if (IsInt(value)) {
+    *out = (U64)(U32)MLuaGetIntVal(value);
+    return TRUE;
+  }
+  number = MLuaToNumber(value);
+  if (MathIsNan(number) || MathIsInf(number) || number < 0.0 ||
+      number >= 18446744073709551616.0) {
+    L->ErrorMsg = "pack integer out of range";
+    return FALSE;
+  }
+  *out = (U64)number;
+  return TRUE;
+}
+
 static int StringPack(MLuaState *L) {
-  /*
-   * Format specifiers:
-   * b/B = signed/unsigned byte
-   * h/H = signed/unsigned short (2 bytes)
-   * i/I = signed/unsigned int (4 bytes)
-   * l/L = signed/unsigned long (8 bytes)
-   * n/N = native size_t / ssize_t
-   * cn = n bytes from string
-   * s = string with length prefix
-   * z = null-terminated string
-   */
   Size fmtlen;
   const char *fmt = GetStrArg(L, 1, &fmtlen);
-  char buf[1024];
+  MLuaStringBuilder builder;
+  char *buf;
+  Size total = 0;
   Size pos = 0;
   Size fi = 0;
   int argIdx = 2;
@@ -750,100 +836,91 @@ static int StringPack(MLuaState *L) {
     return 1;
   }
 
-  while (fi < fmtlen && pos < sizeof(buf) - 8) {
+  /* Measure the complete operation before allocating or writing anything. */
+  while (fi < fmtlen) {
     char c = fmt[fi++];
-
+    Size add = 0;
     switch (c) {
-    case 'b': { /* signed byte */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      I8 val = (I8)MLuaGetIntVal(v);
-      buf[pos++] = (char)val;
+    case 'b': case 'B': add = 1; argIdx++; break;
+    case 'h': case 'H': add = 2; argIdx++; break;
+    case 'i': case 'I': add = 4; argIdx++; break;
+    case 'l': case 'L': case 'n': case 'N': add = 8; argIdx++; break;
+    case 'c':
+      if (!ParsePackCount(L, fmt, fmtlen, &fi, &add)) return -1;
+      if (add > 0) argIdx++;
+      break;
+    case 'z': {
+      Size slen;
+      GetStrArg(L, argIdx++, &slen);
+      if (!MLuaSizeAdd(slen, 1, &add)) {
+        L->ErrorMsg = "format too large";
+        return -1;
+      }
       break;
     }
-    case 'B': { /* unsigned byte */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      U8 val = (U8)MLuaGetIntVal(v);
-      buf[pos++] = (char)val;
+    default:
       break;
     }
-    case 'h': { /* signed short */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      I16 val = (I16)MLuaGetIntVal(v);
-      buf[pos++] = (char)(val & 0xFF);
-      buf[pos++] = (char)((val >> 8) & 0xFF);
+    if (!MLuaSizeAdd(total, add, &total)) {
+      L->ErrorMsg = "format too large";
+      return -1;
+    }
+  }
+
+  buf = MLuaStringBuilderBegin(L, &builder, total);
+  if (!buf) return -1;
+  fi = 0;
+  argIdx = 2;
+  while (fi < fmtlen) {
+    char c = fmt[fi++];
+    switch (c) {
+    case 'b': case 'B':
+      buf[pos++] = (char)(U8)MLuaGetIntVal(MLuaGetStack(L, argIdx++));
+      break;
+    case 'h': case 'H': {
+      U16 val = (U16)MLuaGetIntVal(MLuaGetStack(L, argIdx++));
+      buf[pos++] = (char)(val & 0xFFU);
+      buf[pos++] = (char)(val >> 8);
       break;
     }
-    case 'H': { /* unsigned short */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      U16 val = (U16)MLuaGetIntVal(v);
-      buf[pos++] = (char)(val & 0xFF);
-      buf[pos++] = (char)((val >> 8) & 0xFF);
-      break;
-    }
-    case 'i':
-    case 'I': { /* signed/unsigned int */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      U32 val = (U32)MLuaGetIntVal(v);
-      buf[pos++] = (char)(val & 0xFF);
-      buf[pos++] = (char)((val >> 8) & 0xFF);
-      buf[pos++] = (char)((val >> 16) & 0xFF);
-      buf[pos++] = (char)((val >> 24) & 0xFF);
-      break;
-    }
-    case 'l':
-    case 'L':
-    case 'n':
-    case 'N': { /* 8-byte */
-      MLuaValue v = MLuaGetStack(L, argIdx++);
-      U64 val = IsInt(v) ? (U64)(U32)MLuaGetIntVal(v) : (U64)MLuaToNumber(v);
+    case 'i': case 'I': {
+      U32 val = (U32)MLuaGetIntVal(MLuaGetStack(L, argIdx++));
       int i;
-      for (i = 0; i < 8; i++) {
-        buf[pos++] = (char)((val >> (i * 8)) & 0xFF);
-      }
+      for (i = 0; i < 4; i++) buf[pos++] = (char)(val >> (i * 8));
       break;
     }
-    case 'c': { /* fixed-size string: cn */
-      Size n = 0;
-      while (fi < fmtlen && fmt[fi] >= '0' && fmt[fi] <= '9') {
-        if (n < sizeof(buf)) {
-          n = n * 10 + (Size)(fmt[fi] - '0');
-          if (n > sizeof(buf))
-            n = sizeof(buf);
-        }
-        fi++;
-      }
-      if (n > 0) {
-        Size slen;
-        const char *s = GetStrArg(L, argIdx++, &slen);
-        Size i;
-        for (i = 0; i < n && pos < sizeof(buf); i++) {
-          buf[pos++] = (i < slen && s) ? s[i] : '\0';
-        }
-      }
+    case 'l': case 'L': case 'n': case 'N': {
+      MLuaValue v = MLuaGetStack(L, argIdx++);
+      U64 val;
+      int i;
+      if (!PackU64Value(L, v, &val)) return -1;
+      for (i = 0; i < 8; i++) buf[pos++] = (char)(val >> (i * 8));
       break;
     }
-    case 'z': { /* null-terminated string */
+    case 'c': {
+      Size n;
+      Size slen = 0;
+      const char *s = NULL;
+      Size i;
+      if (!ParsePackCount(L, fmt, fmtlen, &fi, &n)) return -1;
+      if (n > 0) s = GetStrArg(L, argIdx++, &slen);
+      for (i = 0; i < n; i++) buf[pos++] = (s && i < slen) ? s[i] : '\0';
+      break;
+    }
+    case 'z': {
       Size slen;
       const char *s = GetStrArg(L, argIdx++, &slen);
-      Size i;
-      for (i = 0; i < slen && s && pos < sizeof(buf) - 1; i++) {
-        buf[pos++] = s[i];
-      }
+      if (s) MemCpy(buf + pos, s, slen);
+      else MemSet(buf + pos, 0, slen);
+      pos += slen;
       buf[pos++] = '\0';
       break;
     }
-    case ' ':
-    case '<':
-    case '>':
-    case '=':
-      /* Skip alignment/endianness markers */
-      break;
     default:
       break;
     }
   }
-
-  return PushBuiltString(L, MLuaStringNew(L, buf, pos));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -855,6 +932,7 @@ static int StringPacksize(MLuaState *L) {
   const char *fmt = GetStrArg(L, 1, &fmtlen);
   Size size = 0;
   Size fi = 0;
+  Size add;
 
   if (!fmt) {
     MLuaPush(L, MakeInt(0));
@@ -867,21 +945,21 @@ static int StringPacksize(MLuaState *L) {
     switch (c) {
     case 'b':
     case 'B':
-      size += 1;
+      add = 1;
       break;
     case 'h':
     case 'H':
-      size += 2;
+      add = 2;
       break;
     case 'i':
     case 'I':
-      size += 4;
+      add = 4;
       break;
     case 'l':
     case 'L':
     case 'n':
     case 'N':
-      size += 8;
+      add = 8;
       break;
     case 'c': {
       Size n = 0;
@@ -894,12 +972,7 @@ static int StringPacksize(MLuaState *L) {
         }
         fi++;
       }
-      if (n > (Size)-1 - size) {
-        MLuaPush(L, MLUA_NIL);
-        MLuaPush(L, MLuaStringNew(L, "format too large", 16));
-        return 2;
-      }
-      size += n;
+      add = n;
       break;
     }
     case 'z': /* Variable length - cannot compute */
@@ -908,10 +981,21 @@ static int StringPacksize(MLuaState *L) {
       MLuaPush(L, MLuaStringNew(L, "variable length format", 22));
       return 2;
     default:
+      add = 0;
       break;
+    }
+    if (!MLuaSizeAdd(size, add, &size)) {
+      MLuaPush(L, MLUA_NIL);
+      MLuaPush(L, MLuaStringNew(L, "format too large", 16));
+      return 2;
     }
   }
 
+  if (size > (Size)MLUA_INT_MAX) {
+    MLuaPush(L, MLUA_NIL);
+    MLuaPush(L, MLuaStringNew(L, "format too large", 16));
+    return 2;
+  }
   MLuaPush(L, MakeInt((I32)size));
   return 1;
 }
@@ -927,6 +1011,7 @@ static int StringRep(MLuaState *L) {
   const char *s = GetStrArg(L, 1, &len);
   MLuaValue vn = MLuaGetStack(L, 2);
   I32 n = MLuaGetIntVal(vn);
+  MLuaStringBuilder builder;
   char *buf;
   Size total;
   Size bufpos = 0;
@@ -937,16 +1022,13 @@ static int StringRep(MLuaState *L) {
     return 1;
   }
 
-  /* Heap scratch sized exactly (no silent truncation); reclaimed at the
-   * next collection */
-  if ((Size)n > (Size)-1 / len) {
-    L->ErrorMsg = "out of memory";
+  /* Measure once, then build the final interned object directly. */
+  if (!MLuaSizeMul(len, (Size)n, &total)) {
+    L->ErrorMsg = "string too long";
     return -1;
   }
-  total = len * (Size)n;
-  buf = (char *)MLuaAllocNC(L, total);
+  buf = MLuaStringBuilderBegin(L, &builder, total);
   if (!buf) {
-    L->ErrorMsg = "out of memory";
     return -1;
   }
 
@@ -955,7 +1037,7 @@ static int StringRep(MLuaState *L) {
     bufpos += len;
   }
 
-  return PushBuiltString(L, MLuaStringNew(L, buf, bufpos));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -965,6 +1047,7 @@ static int StringRep(MLuaState *L) {
 static int StringReverse(MLuaState *L) {
   Size len;
   const char *s = GetStrArg(L, 1, &len);
+  MLuaStringBuilder builder;
   char *buf;
   const char *p;
   const char *end;
@@ -976,10 +1059,9 @@ static int StringReverse(MLuaState *L) {
   }
 
   /* Unicode-aware: reverse the CODEPOINT sequence (multibyte sequences
-   * stay intact). Transient heap scratch; reclaimed at the next collect. */
-  buf = (char *)MLuaAllocNC(L, len);
+   * stay intact) directly into the final interned object. */
+  buf = MLuaStringBuilderBegin(L, &builder, len);
   if (!buf) {
-    L->ErrorMsg = "out of memory";
     return -1;
   }
 
@@ -997,7 +1079,7 @@ static int StringReverse(MLuaState *L) {
     p += consumed;
   }
 
-  return PushBuiltString(L, MLuaStringNew(L, buf + out, len - out));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */
@@ -1220,6 +1302,7 @@ static int StringUnpack(MLuaState *L) {
 static int StringUpper(MLuaState *L) {
   Size len;
   const char *s = GetStrArg(L, 1, &len);
+  MLuaStringBuilder builder;
   char *buf;
   Size i;
 
@@ -1228,12 +1311,11 @@ static int StringUpper(MLuaState *L) {
     return 1;
   }
 
-  /* Heap scratch (no silent truncation); ASCII-only case mapping — full
+  /* Build the final interned object directly. ASCII-only case mapping — full
    * Unicode case tables are out of budget for a tiny runtime. UTF-8
    * continuation bytes are > 0x7F and pass through untouched. */
-  buf = (char *)MLuaAllocNC(L, len);
+  buf = MLuaStringBuilderBegin(L, &builder, len);
   if (!buf) {
-    L->ErrorMsg = "out of memory";
     return -1;
   }
 
@@ -1246,7 +1328,7 @@ static int StringUpper(MLuaState *L) {
     }
   }
 
-  return PushBuiltString(L, MLuaStringNew(L, buf, len));
+  return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
 }
 
 /* ========================================================================== */

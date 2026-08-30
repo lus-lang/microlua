@@ -110,13 +110,13 @@ MLuaValue MLuaTableNewSized(MLuaState *L, Size arrayHint, Size hashHint) {
         th->InlineArray[i] = MLUA_NIL;
       }
     } else {
+      Size arrayBytes;
       if (arrayHint > (Size)0xFFFFFFFFU) {
         return MakePtr(gch);
       }
-      if (arrayHint > (Size)-1 / sizeof(MLuaValue)) {
+      if (!MLuaSizeMul(arrayHint, sizeof(MLuaValue), &arrayBytes)) {
         return MakePtr(gch);
       }
-      Size arrayBytes = arrayHint * sizeof(MLuaValue);
       MLuaValue *array = (MLuaValue *)MLuaAllocNC(L, arrayBytes);
       if (array) {
         MLuaTableSetArrayData(th, array);
@@ -146,13 +146,13 @@ MLuaValue MLuaTableNewSized(MLuaState *L, Size arrayHint, Size hashHint) {
         th->InlineNodes[i].Value = MLUA_NIL;
       }
     } else {
+      Size hashBytes;
       if (hashHint > (Size)0xFFFFFFFFU) {
         return MakePtr(gch);
       }
-      if (hashHint > (Size)-1 / sizeof(MLuaTableNode)) {
+      if (!MLuaSizeMul(hashHint, sizeof(MLuaTableNode), &hashBytes)) {
         return MakePtr(gch);
       }
-      Size hashBytes = hashHint * sizeof(MLuaTableNode);
       MLuaTableNode *nodes = (MLuaTableNode *)MLuaAllocNC(L, hashBytes);
       if (nodes) {
         MLuaTableSetNodeData(th, nodes);
@@ -202,10 +202,9 @@ static Bool ArrayGrow(MLuaState *L, MLuaTableHeader *th, Size newSize) {
   if (newSize > (Size)0xFFFFFFFFU) {
     return FALSE;
   }
-  if (newSize > (Size)-1 / sizeof(MLuaValue)) {
+  if (!MLuaSizeMul(newSize, sizeof(MLuaValue), &newBytes)) {
     return FALSE;
   }
-  newBytes = newSize * sizeof(MLuaValue);
 
   newArray = (MLuaValue *)MLuaAllocNC(L, newBytes);
   if (!newArray) {
@@ -275,13 +274,15 @@ static Bool TypedArrayGrow(MLuaState *L, MLuaTableHeader *th, Size newSize) {
   MLuaTableNumArray *oldBuf = TypedArray(th);
   MLuaTableNumArray *newBuf;
   Size i;
+  Size dataBytes;
+  Size totalBytes;
 
   if (newSize > (Size)0xFFFFFFFFU ||
-      newSize > ((Size)-1 - sizeof(MLuaTableNumArray)) / sizeof(MLUA_FLOAT)) {
+      !MLuaSizeMul(newSize, sizeof(MLUA_FLOAT), &dataBytes) ||
+      !MLuaSizeAdd(sizeof(MLuaTableNumArray), dataBytes, &totalBytes)) {
     return FALSE;
   }
-  newBuf = (MLuaTableNumArray *)MLuaAllocNC(
-      L, sizeof(MLuaTableNumArray) + newSize * sizeof(MLUA_FLOAT));
+  newBuf = (MLuaTableNumArray *)MLuaAllocNC(L, totalBytes);
   if (!newBuf) {
     return FALSE;
   }
@@ -300,13 +301,17 @@ static Bool TypedArrayDemote(MLuaState *L, MLuaTableHeader *th) {
   MLuaTableNumArray *buf = TypedArray(th);
   Size len = (Size)buf->Len;
   Size cap = th->ArraySize;
+  Size bytes;
   MLuaValue *newArray;
   Size i;
 
   if (cap < len) {
     cap = len; /* defensive; capacity always covers the length */
   }
-  newArray = (MLuaValue *)MLuaAllocNC(L, cap * sizeof(MLuaValue));
+  if (!MLuaSizeMul(cap, sizeof(MLuaValue), &bytes)) {
+    return FALSE;
+  }
+  newArray = (MLuaValue *)MLuaAllocNC(L, bytes);
   if (!newArray) {
     return FALSE;
   }
@@ -417,10 +422,15 @@ static Bool TypedArraySet(MLuaState *L, MLuaTableHeader *th, Size index,
 static Bool TypedArrayPromote(MLuaState *L, MLuaTableHeader *th,
                               MLuaValue value) {
   MLuaTableNumArray *buf;
+  Size dataBytes;
+  Size totalBytes;
 
-  buf = (MLuaTableNumArray *)MLuaAllocNC(
-      L, sizeof(MLuaTableNumArray) +
-             MLUA_TABLE_INITIAL_ARRAY_SIZE * sizeof(MLUA_FLOAT));
+  if (!MLuaSizeMul(MLUA_TABLE_INITIAL_ARRAY_SIZE, sizeof(MLUA_FLOAT),
+                   &dataBytes) ||
+      !MLuaSizeAdd(sizeof(MLuaTableNumArray), dataBytes, &totalBytes)) {
+    return FALSE;
+  }
+  buf = (MLuaTableNumArray *)MLuaAllocNC(L, totalBytes);
   if (!buf) {
     return FALSE;
   }
@@ -568,13 +578,21 @@ static Bool HashGrow(MLuaState *L, MLuaTableHeader *th) {
     return FALSE;
   }
   newCap = MLUA_TABLE_INITIAL_HASH_SIZE;
-  while (newCap < live * 2 + 1) {
-    newCap *= 2;
+  {
+    Size wanted;
+    if (!MLuaSizeMul(live, 2, &wanted) ||
+        !MLuaSizeAdd(wanted, 1, &wanted)) {
+      return FALSE;
+    }
+    while (newCap < wanted) {
+      if (!MLuaSizeMul(newCap, 2, &newCap)) {
+        return FALSE;
+      }
+    }
   }
-  if (newCap > (Size)-1 / sizeof(MLuaTableNode)) {
+  if (!MLuaSizeMul(newCap, sizeof(MLuaTableNode), &newBytes)) {
     return FALSE;
   }
-  newBytes = newCap * sizeof(MLuaTableNode);
 
   MLuaTableNode *newNodes = (MLuaTableNode *)MLuaAllocNC(L, newBytes);
   if (!newNodes) {

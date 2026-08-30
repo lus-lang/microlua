@@ -4,7 +4,9 @@
  */
 
 #include "MLuaAlloc.h"
+#include "MLuaCode.h"
 #include "MLuaDump.h"
+#include "MLuaFunc.h"
 #include "MLuaString.h"
 #include "MLuaVM.h"
 #include <stdio.h>
@@ -142,6 +144,137 @@ static U32 ReadLE32(const char *buf, Size pos) {
          ((U32)(U8)buf[pos + 2] << 16) | ((U32)(U8)buf[pos + 3] << 24);
 }
 
+static U32 Read32(const char *buf, Size pos, int endian) {
+  if (endian == MLUA_BYTECODE_ENDIAN_BIG) {
+    return ((U32)(U8)buf[pos] << 24) | ((U32)(U8)buf[pos + 1] << 16) |
+           ((U32)(U8)buf[pos + 2] << 8) | (U32)(U8)buf[pos + 3];
+  }
+  return ReadLE32(buf, pos);
+}
+
+static Size RootCodeOffset(const char *buf, int endian, Size *maxStackPos,
+                           Size *codeSize) {
+  Size pos = 13;
+  U8 tag = (U8)buf[pos++];
+  if (tag == 5) {
+    U32 len = Read32(buf, pos, endian);
+    pos += 4 + (Size)len;
+  }
+  pos += 4; /* line */
+  pos += 3; /* params, locals, vararg */
+  *maxStackPos = pos++;
+  *codeSize = (Size)Read32(buf, pos, endian);
+  return pos + 4;
+}
+
+typedef struct {
+  char *Buf;
+  Size Cap;
+  Size Pos;
+  int Endian;
+} ChunkWriter;
+
+static void Put8(ChunkWriter *w, U8 value) {
+  if (w->Pos < w->Cap) w->Buf[w->Pos] = (char)value;
+  w->Pos++;
+}
+
+static void Put32(ChunkWriter *w, U32 value) {
+  int i;
+  for (i = 0; i < 4; i++) {
+    int shift = w->Endian == MLUA_BYTECODE_ENDIAN_BIG ? 24 - 8 * i : 8 * i;
+    Put8(w, (U8)(value >> shift));
+  }
+}
+
+static void PutHeader(ChunkWriter *w) {
+  Put8(w, 0x1B); Put8(w, 'M'); Put8(w, 'L'); Put8(w, 'u');
+  Put8(w, MLUA_BYTECODE_VERSION); Put8(w, 0); Put8(w, (U8)w->Endian);
+  Put8(w, 0); Put8(w, 4); Put8(w, 4); Put8(w, 1); Put8(w, 8);
+  Put8(w, MLUA_BYTECODE_FLOAT_IEEE754);
+}
+
+static void PutProtoPrefix(ChunkWriter *w, U8 numLocals) {
+  Put8(w, 0);       /* nil source */
+  Put32(w, 0);      /* line */
+  Put8(w, 0);       /* params */
+  Put8(w, numLocals);
+  Put8(w, 0);       /* vararg */
+  Put8(w, 2);       /* max stack */
+  Put32(w, 1); Put8(w, OP_RET0);
+  Put32(w, 0);      /* constants */
+}
+
+static void PutProtoChain(ChunkWriter *w, Size depth) {
+  PutProtoPrefix(w, 0);
+  Put32(w, 0); /* upvalues */
+  Put32(w, depth > 1 ? 1 : 0);
+  if (depth > 1) PutProtoChain(w, depth - 1);
+  Put32(w, 0); /* line map */
+}
+
+static Size BuildDepthChunk(char *buf, Size cap, int endian, Size depth) {
+  ChunkWriter w = {buf, cap, 0, endian};
+  PutHeader(&w);
+  PutProtoChain(&w, depth);
+  return w.Pos;
+}
+
+static Size BuildUpvalueChunk(char *buf, Size cap, U32 upvalues,
+                              Bool complete) {
+  ChunkWriter w = {buf, cap, 0, MLUA_BYTECODE_ENDIAN_LITTLE};
+  U32 i;
+  PutHeader(&w);
+  PutProtoPrefix(&w, 255);
+  Put32(&w, 0); /* root upvalues */
+  Put32(&w, 1); /* child */
+  PutProtoPrefix(&w, 0);
+  Put32(&w, upvalues);
+  if (complete) {
+    for (i = 0; i < upvalues; i++) {
+      Put8(&w, 1);
+      Put8(&w, (U8)i);
+    }
+    Put32(&w, 0); /* child protos */
+    Put32(&w, 0); /* child line map */
+    Put32(&w, 0); /* root line map */
+  }
+  return w.Pos;
+}
+
+static Size BuildUpvalueReferenceChunk(char *buf, Size cap, U8 inStack,
+                                       U8 index) {
+  ChunkWriter w = {buf, cap, 0, MLUA_BYTECODE_ENDIAN_LITTLE};
+  PutHeader(&w);
+  PutProtoPrefix(&w, 0);
+  Put32(&w, 0); /* root upvalues */
+  Put32(&w, 1); /* child */
+  PutProtoPrefix(&w, 0);
+  Put32(&w, 1); /* child upvalues */
+  Put8(&w, inStack);
+  Put8(&w, index);
+  Put32(&w, 0); /* child protos */
+  Put32(&w, 0); /* child line map */
+  Put32(&w, 0); /* root line map */
+  return w.Pos;
+}
+
+static Size BuildCodeChunk(char *buf, Size cap, const U8 *code, Size codeSize,
+                           U8 isVararg, U8 maxStack) {
+  ChunkWriter w = {buf, cap, 0, MLUA_BYTECODE_ENDIAN_LITTLE};
+  Size i;
+  PutHeader(&w);
+  Put8(&w, 0); Put32(&w, 0);
+  Put8(&w, 0); Put8(&w, 0); Put8(&w, isVararg); Put8(&w, maxStack);
+  Put32(&w, (U32)codeSize);
+  for (i = 0; i < codeSize; i++) Put8(&w, code[i]);
+  Put32(&w, 0); /* constants */
+  Put32(&w, 0); /* upvalues */
+  Put32(&w, 0); /* protos */
+  Put32(&w, 0); /* line map */
+  return w.Pos;
+}
+
 TEST(RejectRetiredOpcode) {
   /* Bytes in the retired opcode slots (0x50 was OP_BAND) must fail
    * ValidateCode at load time instead of reaching the dispatch loop. */
@@ -198,6 +331,165 @@ TEST(RejectOversizedSectionCount) {
   }
 }
 
+static void RejectStackAndTargetMutations(int endian) {
+  const char *src = "return 1";
+  char buf[512];
+  Size maxStackPos;
+  Size codeSize;
+  Size codePos;
+  Size i;
+  Size size = CompileDump(src, buf, sizeof(buf), endian);
+  MLuaState *L;
+
+  ASSERT(size > 0);
+  codePos = RootCodeOffset(buf, endian, &maxStackPos, &codeSize);
+  ASSERT(codeSize >= 3);
+
+  /* POP from an empty evaluator stack. */
+  for (i = 0; i < codeSize; i++) buf[codePos + i] = OP_RET0;
+  buf[codePos] = OP_POP;
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "underflow"), MLUA_ERRRUN);
+
+  /* Three pushes exceed the declared maximum of two. */
+  for (i = 0; i < codeSize; i++) buf[codePos + i] = OP_LOADNIL;
+  buf[maxStackPos] = 2;
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "overflow"), MLUA_ERRRUN);
+
+  /* A short jump into its own operand byte is not an instruction target. */
+  buf[codePos] = OP_JMP;
+  buf[codePos + 1] = (char)-1;
+  for (i = 2; i < codeSize; i++) buf[codePos + i] = OP_RET0;
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "target"), MLUA_ERRRUN);
+}
+
+TEST(RejectMalformedFlowLittleEndian) {
+  RejectStackAndTargetMutations(MLUA_BYTECODE_ENDIAN_LITTLE);
+}
+
+TEST(RejectMalformedFlowBigEndian) {
+  RejectStackAndTargetMutations(MLUA_BYTECODE_ENDIAN_BIG);
+}
+
+TEST(UpvalueCountBoundary) {
+  char buf[4096];
+  Size size = BuildUpvalueChunk(buf, sizeof(buf), 255, TRUE);
+  MLuaState *L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  MLuaValue root;
+  MLuaClosure *rootCl;
+  MLuaClosure *childCl;
+
+  ASSERT(size < sizeof(buf));
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "up255"), MLUA_OK);
+  root = MLuaPop(L);
+  rootCl = MLUA_CLOSURE((MLuaGCHeader *)GetPtr(root));
+  ASSERT_EQ(rootCl->Proto->Protos[0]->UpvaluesSize, 255);
+  childCl = MLuaClosureNew(L, rootCl->Proto->Protos[0], 255);
+  ASSERT(childCl != NULL);
+  ASSERT(MLuaClosureNew(L, rootCl->Proto->Protos[0], 256) == NULL);
+
+  size = BuildUpvalueChunk(buf, sizeof(buf), 256, FALSE);
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "up256"), MLUA_ERRRUN);
+}
+
+TEST(RejectInvalidParentChildUpvalues) {
+  char buf[256];
+  Size size;
+  MLuaState *L;
+
+  size = BuildUpvalueReferenceChunk(buf, sizeof(buf), 1, 0);
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "bad-local-upvalue"), MLUA_ERRRUN);
+
+  size = BuildUpvalueReferenceChunk(buf, sizeof(buf), 0, 0);
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "bad-parent-upvalue"),
+            MLUA_ERRRUN);
+}
+
+TEST(PrototypeDepthBoundary) {
+  static char buf[64 * 1024];
+  Size size;
+  MLuaState *L;
+
+  size = BuildDepthChunk(buf, sizeof(buf), MLUA_BYTECODE_ENDIAN_LITTLE,
+                         MLUA_UNDUMP_MAX_DEPTH);
+  ASSERT(size < sizeof(buf));
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "depth-ok"), MLUA_OK);
+
+  size = BuildDepthChunk(buf, sizeof(buf), MLUA_BYTECODE_ENDIAN_BIG,
+                         MLUA_UNDUMP_MAX_DEPTH + 1);
+  ASSERT(size < sizeof(buf));
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "depth-bad"), MLUA_ERRRUN);
+}
+
+TEST(RejectInvalidJoinsAndMultiResults) {
+  char buf[256];
+  const U8 joinCode[] = {OP_LOADTRUE, OP_JMPF, 1, OP_LOADNIL, OP_RET0};
+  const U8 multiCode[] = {OP_VARARG, 0, OP_RET0};
+  Size size;
+  MLuaState *L;
+
+  size = BuildCodeChunk(buf, sizeof(buf), joinCode, sizeof(joinCode), 0, 2);
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "join"), MLUA_ERRRUN);
+
+  size = BuildCodeChunk(buf, sizeof(buf), multiCode, sizeof(multiCode), 1, 2);
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, size, "multi"), MLUA_ERRRUN);
+}
+
+static void RunLongTargetRoundTrip(int endian) {
+  char source[8192];
+  char chunk[8192];
+  const char *head = "if false then local x=0;";
+  const char *body = "x=x+1;";
+  const char *tail = "end return 42";
+  Size pos = 0;
+  Size i;
+  Size size;
+  MLuaState *L;
+  MLuaValue result;
+  MemCpy(source + pos, head, StrLen(head)); pos += StrLen(head);
+  for (i = 0; i < 100; i++) {
+    MemCpy(source + pos, body, StrLen(body)); pos += StrLen(body);
+  }
+  MemCpy(source + pos, tail, StrLen(tail)); pos += StrLen(tail);
+  source[pos] = '\0';
+  size = CompileDump(source, chunk, sizeof(chunk), endian);
+  ASSERT(size > 0 && size < sizeof(chunk));
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaDoBytecode(L, chunk, size, "long-target"), MLUA_OK);
+  result = MLuaPop(L);
+  ASSERT(IsInt(result));
+  ASSERT_EQ(MLuaGetIntVal(result), 42);
+}
+
+TEST(DynamicLongTargetsBothEndians) {
+  RunLongTargetRoundTrip(MLUA_BYTECODE_ENDIAN_LITTLE);
+  RunLongTargetRoundTrip(MLUA_BYTECODE_ENDIAN_BIG);
+}
+
+#if !MLUA_ENABLE_LINEINFO
+TEST(RejectHugeSkippedLineMap) {
+  char buf[128];
+  ChunkWriter w = {buf, sizeof(buf), 0, MLUA_BYTECODE_ENDIAN_LITTLE};
+  MLuaState *L;
+  PutHeader(&w);
+  PutProtoPrefix(&w, 0);
+  Put32(&w, 0);
+  Put32(&w, 0);
+  Put32(&w, 0xFFFFFFFFU); /* no line-map payload follows */
+  L = MLuaStateInit(TestHeapB, TEST_HEAP_SIZE);
+  ASSERT_EQ(MLuaLoadBytecode(L, buf, w.Pos, "line-map"), MLUA_ERRRUN);
+}
+#endif
+
 int main(void) {
   printf("MicroLua Bytecode Tests\n");
   printf("=======================\n\n");
@@ -212,6 +504,16 @@ int main(void) {
   RUN_TEST(RejectPriorVersion);
   RUN_TEST(RejectRetiredOpcode);
   RUN_TEST(RejectOversizedSectionCount);
+  RUN_TEST(RejectMalformedFlowLittleEndian);
+  RUN_TEST(RejectMalformedFlowBigEndian);
+  RUN_TEST(UpvalueCountBoundary);
+  RUN_TEST(RejectInvalidParentChildUpvalues);
+  RUN_TEST(PrototypeDepthBoundary);
+  RUN_TEST(RejectInvalidJoinsAndMultiResults);
+  RUN_TEST(DynamicLongTargetsBothEndians);
+#if !MLUA_ENABLE_LINEINFO
+  RUN_TEST(RejectHugeSkippedLineMap);
+#endif
 
   printf("\nResults: %d passed, %d failed\n", TestsPassed, TestsFailed);
   return TestsFailed > 0 ? 1 : 0;

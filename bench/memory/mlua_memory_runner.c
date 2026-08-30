@@ -62,7 +62,7 @@ static void PrintStats(const char *label, const MLuaMemoryStats *s) {
           "\"table_inline_hash_count\":%llu,"
           "\"proto_code_bytes\":%llu,"
           "\"proto_constants_bytes\":%llu,\"proto_protos_bytes\":%llu,"
-          "\"proto_upvalues_bytes\":%llu,\"proto_lineinfo_bytes\":%llu,"
+          "\"proto_upvalues_bytes\":%llu,"
           "\"proto_linemap_bytes\":%llu,\"object_count\":[",
           label, (unsigned long long)s->HeapUsed,
           (unsigned long long)s->HeapPeak, (unsigned long long)s->HeapTotal,
@@ -86,7 +86,6 @@ static void PrintStats(const char *label, const MLuaMemoryStats *s) {
           (unsigned long long)s->ProtoConstantsBytes,
           (unsigned long long)s->ProtoProtosBytes,
           (unsigned long long)s->ProtoUpvaluesBytes,
-          (unsigned long long)s->ProtoLineInfoBytes,
           (unsigned long long)s->ProtoLineMapBytes);
   for (i = 0; i < MLUA_MEMORY_TYPE_SLOTS; i++) {
     fprintf(stderr, "%s%llu", i == 0 ? "" : ",",

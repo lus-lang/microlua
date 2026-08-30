@@ -17,23 +17,12 @@ MLUA_STATIC_ASSERT((MLUA_STRING_TABLE_INITIAL_SIZE &
 /* String Hash (FNV-1a)                                                       */
 /* ========================================================================== */
 
-#define FNV_OFFSET_BASIS 2166136261U
-#define FNV_PRIME 16777619U
-
-/* One byte's worth of hash mixing. Both variants are left folds, so the
- * incremental concat hashing below works identically with either. */
-#if MLUA_HASH_SHIFT_XOR
-#define HASH_STEP(h, c) ((h) ^ (((h) << 5) + ((h) >> 2) + (U32)(c)))
-#else
-#define HASH_STEP(h, c) (((h) ^ (U32)(c)) * FNV_PRIME)
-#endif
-
 U32 MLuaStringHash(const char *str, Size len) {
-  U32 hash = FNV_OFFSET_BASIS;
+  U32 hash = MLUA_STRING_HASH_BASIS;
   Size i;
 
   for (i = 0; i < len; i++) {
-    hash = HASH_STEP(hash, (U8)str[i]);
+    hash = MLuaStringHashByte(hash, (U8)str[i]);
   }
 
   return hash;
@@ -41,13 +30,13 @@ U32 MLuaStringHash(const char *str, Size len) {
 
 /* Hash and detect pure ASCII in the same pass over the bytes. */
 static U32 StringHashAscii(const char *str, Size len, Bool *allAscii) {
-  U32 hash = FNV_OFFSET_BASIS;
+  U32 hash = MLUA_STRING_HASH_BASIS;
   U8 acc = 0;
   Size i;
 
   for (i = 0; i < len; i++) {
     U8 c = (U8)str[i];
-    hash = HASH_STEP(hash, c);
+    hash = MLuaStringHashByte(hash, c);
     acc |= c;
   }
 
@@ -67,7 +56,10 @@ Bool MLuaStringTableInit(MLuaState *L) {
     return TRUE; /* Already initialized */
   }
 
-  bytesNeeded = MLUA_STRING_TABLE_INITIAL_SIZE * sizeof(MLuaValue);
+  if (!MLuaSizeMul(MLUA_STRING_TABLE_INITIAL_SIZE, sizeof(MLuaValue),
+                   &bytesNeeded)) {
+    return FALSE;
+  }
   L->StringTable = (MLuaValue *)MLuaAlloc(L, bytesNeeded);
 
   if (!L->StringTable) {
@@ -150,9 +142,14 @@ static MLuaValue *StringTableFind(MLuaState *L, const char *str, Size len,
 static Bool StringTableResize(MLuaState *L) {
   Size oldCap = L->StringTableCap;
   MLuaValue *oldEntries = L->StringTable;
-  Size newCap = oldCap * 2;
-  Size bytesNeeded = newCap * sizeof(MLuaValue);
+  Size newCap;
+  Size bytesNeeded;
   Size i;
+
+  if (!MLuaSizeMul(oldCap, 2, &newCap) ||
+      !MLuaSizeMul(newCap, sizeof(MLuaValue), &bytesNeeded)) {
+    return FALSE;
+  }
 
   L->StringTable = (MLuaValue *)MLuaAlloc(L, bytesNeeded);
   if (!L->StringTable) {
@@ -187,6 +184,12 @@ static Bool StringTableResize(MLuaState *L) {
   return TRUE;
 }
 
+/* Capacities are powers of two backed by an actual MLuaValue array, so this
+ * multiplication cannot approach Size overflow on any supported port.  Keep
+ * the hot insertion threshold branch as compact as the original. */
+#define STRING_TABLE_THRESHOLD(cap)                                           \
+  (((cap) * MLUA_STRING_TABLE_LOAD_FACTOR) / 100)
+
 /*
  * Insert strVal into the intern table. `hint` may carry the empty slot a
  * preceding StringTableFind miss returned, saving the re-probe; it is
@@ -201,7 +204,7 @@ static Bool StringTableInsert(MLuaState *L, MLuaValue strVal,
   MLuaStringHeader *sh;
 
   /* Check if resize needed */
-  threshold = (L->StringTableCap * MLUA_STRING_TABLE_LOAD_FACTOR) / 100;
+  threshold = STRING_TABLE_THRESHOLD(L->StringTableCap);
   if (L->StringTableCount >= threshold) {
     if (StringTableResize(L)) {
       hint = NULL; /* the table was rebuilt; the old probe is meaningless */
@@ -256,11 +259,13 @@ Bool MLuaStringTableShrink(MLuaState *L) {
     }
   }
 
-  while (liveCount >= (newCap * MLUA_STRING_TABLE_LOAD_FACTOR) / 100) {
-    newCap *= 2;
+  while (liveCount >= STRING_TABLE_THRESHOLD(newCap)) {
+    if (!MLuaSizeMul(newCap, 2, &newCap)) {
+      return FALSE;
+    }
   }
 
-  if (newCap * 2 >= oldCap) {
+  if (newCap >= oldCap / 2) {
     /* No rebuild: the table keeps its tombstones, so the load-factor
      * count must keep counting them. StringTableCount tracks OCCUPIED
      * slots (live + tombstones; tombstone reuse doesn't increment it),
@@ -272,7 +277,9 @@ Bool MLuaStringTableShrink(MLuaState *L) {
     return FALSE;
   }
 
-  bytesNeeded = newCap * sizeof(MLuaValue);
+  if (!MLuaSizeMul(newCap, sizeof(MLuaValue), &bytesNeeded)) {
+    return FALSE;
+  }
   L->StringTable = (MLuaValue *)MLuaAlloc(L, bytesNeeded);
   if (!L->StringTable) {
     L->StringTable = oldEntries;
@@ -331,6 +338,11 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
    * impossible: a non-NUL-terminated buffer would be read out of bounds.)
    */
 
+  if (!str && len != 0) {
+    L->ErrorMsg = "invalid string buffer";
+    return MLUA_NIL;
+  }
+
   /* Use short string for small byte strings. */
   if (len <= MLUA_SHORTSTR_MAX) {
     return MLuaStringNewShort(str, len);
@@ -361,11 +373,11 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
 
   /* Allocate new string */
   headerSize = sizeof(MLuaStringHeader);
-  if (len > (Size)-1 - headerSize - 1) {
+  if (!MLuaSizeAdd(headerSize, len, &totalDataSize) ||
+      !MLuaSizeAdd(totalDataSize, 1, &totalDataSize)) {
     L->ErrorMsg = "string too long";
     return MLUA_NIL;
   }
-  totalDataSize = headerSize + len + 1; /* +1 for null terminator */
 
   gch = MLuaAllocObjectNC(L, OBJTYPE_STRING, totalDataSize);
   if (!gch) {
@@ -394,6 +406,82 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
   }
 
   return result;
+}
+
+char *MLuaStringBuilderBegin(MLuaState *L, MLuaStringBuilder *builder,
+                             Size len) {
+  Size payload;
+  if (!builder || len > (Size)MLUA_STR_LEN_MASK) {
+    L->ErrorMsg = "string too long";
+    return NULL;
+  }
+  builder->Object = NULL;
+  builder->Length = len;
+  if (len <= MLUA_SHORTSTR_MAX) {
+    builder->Data = builder->Short;
+    return builder->Data;
+  }
+  if (L->StringTableCap == 0 && !MLuaStringTableInit(L)) {
+    L->ErrorMsg = "out of memory";
+    return NULL;
+  }
+  if (!MLuaSizeAdd(sizeof(MLuaStringHeader), len, &payload) ||
+      !MLuaSizeAdd(payload, 1, &payload)) {
+    L->ErrorMsg = "string too long";
+    return NULL;
+  }
+  builder->Object = MLuaAllocObjectNC(L, OBJTYPE_STRING, payload);
+  if (!builder->Object) {
+    L->ErrorMsg = "out of memory";
+    return NULL;
+  }
+  builder->Data = (char *)MLUA_STRDATA(MLUA_STRHEADER(builder->Object));
+  return builder->Data;
+}
+
+MLuaValue MLuaStringBuilderFinishHashed(MLuaState *L,
+                                        MLuaStringBuilder *builder, U32 hash,
+                                        Bool ascii) {
+  MLuaStringHeader *sh;
+  MLuaValue result;
+  MLuaValue *slot;
+  if (!builder || !builder->Data) {
+    L->ErrorMsg = "invalid string builder";
+    return MLUA_NIL;
+  }
+  if (!builder->Object) {
+    return MLuaStringNewShort(builder->Data, builder->Length);
+  }
+  sh = MLUA_STRHEADER(builder->Object);
+  builder->Data[builder->Length] = '\0';
+  sh->Hash = hash;
+  sh->Length = (U32)builder->Length |
+               (ascii ? MLUA_STR_ASCII_BIT : 0);
+  result = MakePtr(builder->Object);
+  slot = StringTableFind(L, builder->Data, builder->Length, hash);
+  if (slot && IsPtr(*slot)) {
+    return *slot;
+  }
+  if (!StringTableInsert(L, result, slot)) {
+    L->ErrorMsg = "out of memory";
+    return MLUA_NIL;
+  }
+  return result;
+}
+
+MLuaValue MLuaStringBuilderFinish(MLuaState *L,
+                                  MLuaStringBuilder *builder) {
+  Bool ascii;
+  U32 hash;
+  if (!builder || !builder->Data) {
+    L->ErrorMsg = "invalid string builder";
+    return MLUA_NIL;
+  }
+  if (!builder->Object) {
+    return MLuaStringNewShort(builder->Data, builder->Length);
+  }
+  hash = StringHashAscii(builder->Data, builder->Length, &ascii);
+  return MLuaStringBuilderFinishHashed(L, builder, hash, ascii);
 }
 
 /* ========================================================================== */
@@ -540,49 +628,41 @@ int MLuaStringCompare(MLuaValue a, MLuaValue b) {
 }
 
 MLuaValue MLuaStringConcat(MLuaState *L, MLuaValue a, MLuaValue b) {
-  const char *sa;
-  const char *sb;
-  Size lenA;
-  Size lenB;
-  Size totalLen;
-  char *buf;
-  MLuaValue result;
-
-  sa = MLuaStringData(a);
-  sb = MLuaStringData(b);
-  lenA = MLuaStringLen(a);
-  lenB = MLuaStringLen(b);
-  totalLen = lenA + lenB;
-
-  /* Allocate temporary buffer on heap for concatenation */
-  buf = (char *)MLuaAllocNC(L, totalLen + 1);
-  if (!buf) {
-    L->ErrorMsg = "out of memory";
-    return MLUA_NIL;
-  }
-
-  MemCpy(buf, sa, lenA);
-  MemCpy(buf + lenA, sb, lenB);
-  buf[totalLen] = '\0';
-
-  result = MLuaStringNew(L, buf, totalLen);
-
-  /* Note: buf will be collected by GC eventually */
-  return result;
+  MLuaValue values[2];
+  values[0] = a;
+  values[1] = b;
+  return MLuaStringConcatMany(L, values, 2);
 }
 
 MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
   Size totalLen = 0;
   Size off = 0;
   int i;
+  Size payload;
   MLuaGCHeader *gch;
   MLuaStringHeader *sh;
   char *data;
   MLuaValue result;
   MLuaValue *slot;
 
+  if (count < 0 || (count > 0 && !vals)) {
+    L->ErrorMsg = "invalid string vector";
+    return MLUA_NIL;
+  }
+
   for (i = 0; i < count; i++) {
-    totalLen += MLuaStringLen(vals[i]);
+    Size partLen = MLuaStringLen(vals[i]);
+#if MLUA_PTR_SIZE == 4
+    if (partLen > (Size)MLUA_STR_LEN_MASK - totalLen) {
+      L->ErrorMsg = "string too long";
+      return MLUA_NIL;
+    }
+#endif
+    totalLen += partLen;
+  }
+  if (totalLen > (Size)MLUA_STR_LEN_MASK) {
+    L->ErrorMsg = "string too long";
+    return MLUA_NIL;
   }
 
   /* Short result: assemble into a tiny buffer and return a short
@@ -601,18 +681,6 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
     return MLuaStringNewShort(tmp, totalLen);
   }
 
-  if (totalLen > (Size)MLUA_STR_LEN_MASK) {
-    L->ErrorMsg = "string too long";
-    return MLUA_NIL;
-  }
-
-  if (L->StringTableCap == 0) {
-    if (!MLuaStringTableInit(L)) {
-      L->ErrorMsg = "out of memory";
-      return MLUA_NIL;
-    }
-  }
-
   /*
    * Allocate the result object up front and copy the operands straight into
    * its data with (vectorizable) MemCpy -- no temporary buffer and no second
@@ -621,15 +689,26 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
    * alias across operands. No GC runs inside an allocation (safepoint model),
    * so the operand pointers stay valid throughout.
    */
-  gch = MLuaAllocObjectNC(L, OBJTYPE_STRING,
-                            sizeof(MLuaStringHeader) + totalLen + 1);
+  if (totalLen > (Size)MLUA_STR_LEN_MASK) {
+    L->ErrorMsg = "string too long";
+    return MLUA_NIL;
+  }
+  if (L->StringTableCap == 0 && !MLuaStringTableInit(L)) {
+    L->ErrorMsg = "out of memory";
+    return MLUA_NIL;
+  }
+  if (!MLuaSizeAdd(sizeof(MLuaStringHeader), totalLen, &payload) ||
+      !MLuaSizeAdd(payload, 1, &payload)) {
+    L->ErrorMsg = "string too long";
+    return MLUA_NIL;
+  }
+  gch = MLuaAllocObjectNC(L, OBJTYPE_STRING, payload);
   if (!gch) {
     L->ErrorMsg = "out of memory";
     return MLUA_NIL;
   }
   sh = MLUA_STRHEADER(gch);
   data = (char *)MLUA_STRDATA(sh);
-
   for (i = 0; i < count; i++) {
     const char *s = MLuaStringData(vals[i]);
     Size n = MLuaStringLen(vals[i]);
@@ -662,31 +741,24 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
     }
     for (k = firstLen; k < totalLen; k++) {
       U8 c = (U8)data[k];
-      hash = HASH_STEP(hash, c);
+      hash = MLuaStringHashByte(hash, c);
       acc |= c;
     }
-    sh->Hash = hash;
     /* ASCII iff the first operand was and the folded bytes stayed below
      * 0x80 -- same incremental structure as the hash. */
     if (ascii && (acc & 0x80U) != 0) {
       ascii = FALSE;
     }
+    sh->Hash = hash;
     sh->Length = (U32)totalLen | (ascii ? MLUA_STR_ASCII_BIT : 0);
   }
   result = MakePtr(gch);
-
-  /*
-   * Dedup against the intern table using the now-contiguous bytes. Concat
-   * results are usually unique (a miss that inserts); on the rare hit the
-   * freshly built object is simply left for the collector, preserving the
-   * "equal contents => identical pointer" invariant.
-   */
   slot = StringTableFind(L, data, totalLen, sh->Hash);
   if (slot && IsPtr(*slot)) {
     return *slot;
   }
   if (!StringTableInsert(L, result, slot)) {
-    L->ErrorMsg = "out of memory"; /* un-interned strings must not escape */
+    L->ErrorMsg = "out of memory";
     return MLUA_NIL;
   }
   return result;

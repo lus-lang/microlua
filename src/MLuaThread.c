@@ -82,6 +82,10 @@ MLuaValue MLuaThreadNew(MLuaState *L, MLuaValue func) {
   MLuaValue *locals;
   MLuaValue *args;
   MLuaFrame *frames;
+  Size evalBytes;
+  Size localsBytes;
+  Size argsBytes;
+  Size frameBytes;
   Size i;
 
   /* Validate that func is a function */
@@ -93,12 +97,16 @@ MLuaValue MLuaThreadNew(MLuaState *L, MLuaValue func) {
    * move), keeping the thread object allocation last so 'func' need not
    * survive an allocation while unanchored — pre-Phase-3 the GC cannot
    * relocate, and post-Phase-3 these are pinned RAW objects. */
-  eval = (MLuaValue *)MLuaAlloc(L, MLUA_THREAD_EVAL_SIZE * sizeof(MLuaValue));
-  locals =
-      (MLuaValue *)MLuaAlloc(L, MLUA_THREAD_LOCALS_SIZE * sizeof(MLuaValue));
-  args = (MLuaValue *)MLuaAlloc(L, MLUA_THREAD_ARGS_SIZE * sizeof(MLuaValue));
-  frames =
-      (MLuaFrame *)MLuaAlloc(L, MLUA_THREAD_FRAMES_SIZE * sizeof(MLuaFrame));
+  if (!MLuaSizeMul(MLUA_THREAD_EVAL_SIZE, sizeof(MLuaValue), &evalBytes) ||
+      !MLuaSizeMul(MLUA_THREAD_LOCALS_SIZE, sizeof(MLuaValue), &localsBytes) ||
+      !MLuaSizeMul(MLUA_THREAD_ARGS_SIZE, sizeof(MLuaValue), &argsBytes) ||
+      !MLuaSizeMul(MLUA_THREAD_FRAMES_SIZE, sizeof(MLuaFrame), &frameBytes)) {
+    return MLUA_NIL;
+  }
+  eval = (MLuaValue *)MLuaAlloc(L, evalBytes);
+  locals = (MLuaValue *)MLuaAlloc(L, localsBytes);
+  args = (MLuaValue *)MLuaAlloc(L, argsBytes);
+  frames = (MLuaFrame *)MLuaAlloc(L, frameBytes);
   if (!eval || !locals || !args || !frames) {
     return MLUA_NIL;
   }
@@ -160,9 +168,26 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
   MLuaThread *th;
   MLuaThread *prev;
   MLuaStatus status;
+  Size inputCount;
+  Size transferCount;
+  Size savedLastCallResults;
+  MLuaExecCtx *resumerCtx;
   Size i;
 
+  if (!nres) {
+    L->ErrorMsg = "null coroutine result count";
+    return MLUA_ERRRUN;
+  }
   *nres = 0;
+
+  if (nargs < 0) {
+    L->ErrorMsg = "negative coroutine argument count";
+    return MLUA_ERRRUN;
+  }
+  if (nargs > 0 && !argv) {
+    L->ErrorMsg = "null coroutine argument vector";
+    return MLUA_ERRRUN;
+  }
 
   if (!MLuaIsThread(thread)) {
     L->ErrorMsg = "cannot resume non-thread";
@@ -181,6 +206,18 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
     return MLUA_ERRRUN;
   }
 
+  inputCount = (Size)nargs;
+  if (th->Ctx.EvalTop > th->Ctx.EvalStackSize ||
+      (th->Ctx.FrameTop == 0
+           ? (inputCount > th->Ctx.EvalStackSize - 1)
+           : ((inputCount == 0 ? 1 : inputCount) >
+              th->Ctx.EvalStackSize - th->Ctx.EvalTop))) {
+    L->ErrorMsg = "coroutine argument stack overflow";
+    return MLUA_ERRRUN;
+  }
+
+  savedLastCallResults = L->LastCallResults;
+
   /* Save the resumer's context and switch over */
   SaveCtx(L, OwnerCtx(L));
 
@@ -196,13 +233,10 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
 
   if (th->Ctx.FrameTop == 0) {
     /* First resume: the function sits at EvalStack[0]; arguments follow */
-    if ((Size)nargs + 1 > L->EvalStackSize) {
-      nargs = (int)(L->EvalStackSize - 1);
-    }
-    for (i = 0; i < (Size)nargs; i++) {
+    for (i = 0; i < inputCount; i++) {
       L->EvalStack[1 + i] = argv[i];
     }
-    L->EvalTop = 1 + (Size)nargs;
+    L->EvalTop = 1 + inputCount;
 
     /* MLuaCall increments CCallDepth itself; the body runs at depth+1 */
     th->BaseCCalls = L->CCallDepth + 1;
@@ -214,13 +248,15 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
     L->ArgsTop = th->XferBase;
 
     if (nargs == 0) {
-      MLuaPush(L, MLUA_NIL); /* >=1-result call convention */
+      L->EvalStack[L->EvalTop++] = MLUA_NIL; /* >=1-result convention */
       L->LastCallResults = 1;
     } else {
-      for (i = 0; i < (Size)nargs; i++) {
-        MLuaPush(L, argv[i]);
+      Size start = L->EvalTop;
+      for (i = 0; i < inputCount; i++) {
+        L->EvalStack[start + i] = argv[i];
       }
-      L->LastCallResults = (Size)nargs;
+      L->EvalTop = start + inputCount;
+      L->LastCallResults = inputCount;
     }
 
     /* Re-entering the suspended frames is a C boundary too */
@@ -246,6 +282,26 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
   /* Capture the thread's final state, switch back to the resumer */
   SaveCtx(L, &th->Ctx);
 
+  transferCount = status == MLUA_YIELD
+                      ? th->XferCount
+                      : (status == MLUA_OK ? th->Ctx.EvalTop : 0);
+  if ((status == MLUA_YIELD &&
+       (th->XferBase > th->Ctx.ArgsSize ||
+        transferCount > th->Ctx.ArgsSize - th->XferBase))) {
+    status = MLUA_ERRRUN;
+    L->ErrorMsg = "invalid coroutine yield window";
+    transferCount = 0;
+  }
+
+  resumerCtx = prev ? &prev->Ctx : &L->MainCtx;
+  if ((status == MLUA_OK || status == MLUA_YIELD) &&
+      (resumerCtx->EvalTop > resumerCtx->EvalStackSize ||
+       transferCount > resumerCtx->EvalStackSize - resumerCtx->EvalTop)) {
+    status = MLUA_ERRRUN;
+    L->ErrorMsg = "coroutine result stack overflow";
+    transferCount = 0;
+  }
+
   L->CurrentThread = prev;
   if (prev) {
     prev->Status = THREAD_RUNNING;
@@ -256,10 +312,12 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
     th->Status = THREAD_SUSPENDED;
 
     /* Hand the yielded values (the yield call's arguments) to the resumer */
-    for (i = 0; i < th->XferCount; i++) {
-      MLuaPush(L, th->Ctx.Args[th->XferBase + i]);
+    for (i = 0; i < transferCount; i++) {
+      L->EvalStack[L->EvalTop + i] = th->Ctx.Args[th->XferBase + i];
     }
-    *nres = th->XferCount;
+    L->EvalTop += transferCount;
+    L->LastCallResults = transferCount;
+    *nres = transferCount;
     return MLUA_YIELD;
   }
 
@@ -267,16 +325,19 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
     /* Finished: frame 0's EvalBase is 0, so the return values are exactly
      * EvalStack[0..EvalTop) of the thread's context. */
     th->Status = THREAD_DEAD;
-    for (i = 0; i < th->Ctx.EvalTop; i++) {
-      MLuaPush(L, th->Ctx.EvalStack[i]);
+    for (i = 0; i < transferCount; i++) {
+      L->EvalStack[L->EvalTop + i] = th->Ctx.EvalStack[i];
     }
-    *nres = th->Ctx.EvalTop;
+    L->EvalTop += transferCount;
+    L->LastCallResults = transferCount;
+    *nres = transferCount;
     th->Ctx.EvalTop = 0;
     return MLUA_OK;
   }
 
   /* Error: the thread dies; its frames were already unwound by RunVM */
   th->Status = THREAD_DEAD;
+  L->LastCallResults = savedLastCallResults;
   if (IsNil(th->ErrorValue)) {
     th->ErrorValue = MLuaStringNew(L, "error", 5);
   }
@@ -290,7 +351,10 @@ int MLuaThreadResume(MLuaState *L, MLuaValue thread, const MLuaValue *argv,
 int MLuaThreadYield(MLuaState *L, int nresults) {
   MLuaThread *th = L->CurrentThread;
 
-  UNUSED(nresults);
+  if (nresults < 0 || (Size)nresults > L->ArgsCount) {
+    L->ErrorMsg = "invalid coroutine yield result count";
+    return MLUA_ERRRUN;
+  }
 
   if (!th) {
     L->ErrorMsg = "attempt to yield from outside a coroutine";
@@ -305,7 +369,7 @@ int MLuaThreadYield(MLuaState *L, int nresults) {
   /* The yield values are exactly this C call's arguments: hand the window
    * over to the resumer (the dispatch loop keeps it reserved). */
   th->XferBase = L->ArgsBase;
-  th->XferCount = L->ArgsCount;
+  th->XferCount = (Size)nresults;
 
   L->YieldFlag = TRUE;
   return MLUA_OK;

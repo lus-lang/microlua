@@ -136,6 +136,24 @@ typedef enum {
 /* Array length */
 #define ARRAY_LEN(arr) (sizeof(arr) / sizeof((arr)[0]))
 
+/* Checked Size arithmetic for all attacker-influenced allocation and length
+ * calculations.  TRUE means the result was representable. */
+static inline Bool MLuaSizeAdd(Size a, Size b, Size *out) {
+  if (a > (Size)-1 - b) {
+    return FALSE;
+  }
+  *out = a + b;
+  return TRUE;
+}
+
+static inline Bool MLuaSizeMul(Size a, Size b, Size *out) {
+  if (a != 0 && b > (Size)-1 / a) {
+    return FALSE;
+  }
+  *out = a * b;
+  return TRUE;
+}
+
 /* ========================================================================== */
 /* Memory functions (freestanding replacements)                               */
 /* ========================================================================== */

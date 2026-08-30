@@ -75,7 +75,10 @@ def main():
     # printed success with elements missing.
     oom_overcommit = (
         "local keep = {} "
-        "for i = 1, 25 do keep[i] = string.rep('x', 2000) .. i end "
+        # The payload alone exceeds 64 KiB on both 32-bit and 64-bit builds;
+        # 25 entries fit on true 32-bit targets because their table/value
+        # metadata is smaller.
+        "for i = 1, 40 do keep[i] = string.rep('x', 2000) .. i end "
         "print('done', #keep)"
     )
     result = run_lua(mlua, oom_overcommit, 65536)

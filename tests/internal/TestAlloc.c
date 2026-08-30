@@ -5,7 +5,12 @@
 
 #include "MLuaAlloc.h"
 #include "MLuaCore.h"
+#include "MLuaDump.h"
+#include "MLuaGC.h"
+#include "MLuaString.h"
+#include "MLuaVM.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 static int TestsPassed = 0;
 static int TestsFailed = 0;
@@ -36,6 +41,64 @@ static int TestsFailed = 0;
 /* Test heap size */
 #define TEST_HEAP_SIZE (64 * 1024) /* 64 KB */
 static U8 TestHeap[TEST_HEAP_SIZE] MLUA_ALIGNAS(MLUA_ALIGNMENT);
+
+typedef struct {
+  Size Allocations;
+  Size Frees;
+  Size Outstanding;
+} CountingAllocator;
+
+/* Keep the returned payload MLUA_ALIGNMENT-aligned on true 32-bit targets:
+ * a one-word metadata prefix is only four bytes there. */
+typedef union {
+  Size SizeBytes;
+  U64 AlignAndSize;
+} CountingHeader;
+
+static void *CountingAlloc(MLuaState *L, void *ctx, Size size) {
+  CountingAllocator *counter = (CountingAllocator *)ctx;
+  CountingHeader *header;
+  (void)L;
+  header = (CountingHeader *)malloc(sizeof(*header) + size);
+  if (!header) {
+    return NULL;
+  }
+  header->SizeBytes = size;
+  counter->Allocations++;
+  counter->Outstanding++;
+  return header + 1;
+}
+
+static void CountingFree(MLuaState *L, void *ctx, void *ptr) {
+  CountingAllocator *counter = (CountingAllocator *)ctx;
+  CountingHeader *header;
+  (void)L;
+  if (!ptr) {
+    return;
+  }
+  header = ((CountingHeader *)ptr) - 1;
+  counter->Frees++;
+  counter->Outstanding--;
+  free(header);
+}
+
+typedef struct {
+  U8 Bytes[64 * 1024];
+  Size Top;
+  Size Allocations;
+} ArenaAllocator;
+
+static void *ArenaAlloc(MLuaState *L, void *ctx, Size size) {
+  ArenaAllocator *arena = (ArenaAllocator *)ctx;
+  Size start = ALIGN_UP(arena->Top, MLUA_ALIGNMENT);
+  (void)L;
+  if (size > sizeof(arena->Bytes) - start) {
+    return NULL;
+  }
+  arena->Top = start + size;
+  arena->Allocations++;
+  return arena->Bytes + start;
+}
 
 /* ========================================================================== */
 /* State Initialization Tests                                                 */
@@ -202,6 +265,135 @@ TEST(MemoryStats) {
   ASSERT_EQ(newUsed + newFree, total);
 }
 
+TEST(CheckedSizeArithmetic) {
+  Size out = 0;
+  ASSERT(MLuaSizeAdd(12, 30, &out));
+  ASSERT_EQ(out, 42);
+  ASSERT(!MLuaSizeAdd((Size)-1, 1, &out));
+  ASSERT(MLuaSizeMul(6, 7, &out));
+  ASSERT_EQ(out, 42);
+  ASSERT(!MLuaSizeMul((Size)-1, 2, &out));
+}
+
+TEST(VectorGC_ReclaimsAndFreesState) {
+  CountingAllocator counter = {0, 0, 0};
+  MLuaState *L =
+      MLuaNewVectorState(&counter, CountingAlloc, CountingFree);
+  MLuaValue rooted;
+  Size baseline;
+  Size withGarbage;
+  MLuaMemoryStats rootedStats;
+  MLuaMemoryStats sweptStats;
+
+  ASSERT_NE(L, NULL);
+  baseline = MLuaMemoryUsed(L);
+  rooted = MLuaStringNew(L, "reachable-vector-string", 23);
+  ASSERT(!IsNil(rooted));
+  L->Registry = rooted;
+  ASSERT(!IsNil(MLuaStringNew(L, "unreachable-vector-string", 25)));
+  withGarbage = MLuaMemoryUsed(L);
+  ASSERT_GT(withGarbage, baseline);
+
+  MLuaGCCollect(L);
+  ASSERT_EQ(L->Registry, rooted);
+  ASSERT_LT(MLuaMemoryUsed(L), withGarbage);
+  MLuaGetMemoryStats(L, &rootedStats);
+  ASSERT_EQ(rootedStats.HeapUsed, MLuaMemoryUsed(L));
+  ASSERT_GT(rootedStats.ObjectCount[OBJTYPE_STRING], 0);
+
+  L->Registry = MLUA_NIL;
+  MLuaGCCollect(L);
+  MLuaGCCollect(L); /* reclaim a weak-table resize's abandoned buffer */
+  ASSERT_LT(MLuaMemoryUsed(L), withGarbage);
+  MLuaGetMemoryStats(L, &sweptStats);
+  ASSERT_EQ(sweptStats.HeapUsed, MLuaMemoryUsed(L));
+  ASSERT_LT(sweptStats.ObjectCount[OBJTYPE_STRING],
+            rootedStats.ObjectCount[OBJTYPE_STRING]);
+
+  MLuaFreeState(L);
+  ASSERT_EQ(counter.Outstanding, 0);
+  ASSERT_EQ(counter.Allocations, counter.Frees);
+}
+
+TEST(VectorGC_ReusesWithoutFreeFunction) {
+  ArenaAllocator arena;
+  MLuaState *L;
+  Size allocations;
+  void *first;
+  void *second;
+
+  MemSet(&arena, 0, sizeof(arena));
+  L = MLuaNewVectorState(&arena, ArenaAlloc, NULL);
+  ASSERT_NE(L, NULL);
+  first = MLuaAlloc(L, 257);
+  ASSERT_NE(first, NULL);
+  MLuaGCCollect(L);
+  allocations = arena.Allocations;
+  second = MLuaAlloc(L, 257);
+  ASSERT_NE(second, NULL);
+  ASSERT_EQ(second, first);
+  ASSERT_EQ(arena.Allocations, allocations);
+  MLuaFreeState(L); /* supported no-op: arena remains caller-owned */
+}
+
+TEST(VectorGC_FailedBytecodeLoadReclaimed) {
+  CountingAllocator counter = {0, 0, 0};
+  MLuaState *L =
+      MLuaNewVectorState(&counter, CountingAlloc, CountingFree);
+  const U8 truncated[] = {0x1B,
+                          'M',
+                          'L',
+                          'u',
+                          MLUA_BYTECODE_VERSION,
+                          0,
+                          MLUA_BYTECODE_ENDIAN_LITTLE,
+                          0,
+                          4,
+                          4,
+                          1,
+                          8,
+                          MLUA_BYTECODE_FLOAT_IEEE754};
+  Size withFailure;
+  Size freesBefore;
+
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaLoadBytecode(L, (const char *)truncated, sizeof(truncated),
+                            "truncated"),
+            MLUA_ERRRUN);
+  withFailure = MLuaMemoryUsed(L);
+  freesBefore = counter.Frees;
+  MLuaSetTop(L, 0); /* discard the loader's public error value */
+  MLuaGCCollect(L);
+  MLuaGCCollect(L);
+  ASSERT_LT(MLuaMemoryUsed(L), withFailure);
+  ASSERT_GT(counter.Frees, freesBefore);
+  MLuaFreeState(L);
+  ASSERT_EQ(counter.Outstanding, 0);
+}
+
+#if MLUA_ENABLE_COMPILER
+TEST(VectorGC_CoroutineBuffersSurvive) {
+  CountingAllocator counter = {0, 0, 0};
+  MLuaState *L =
+      MLuaNewVectorState(&counter, CountingAlloc, CountingFree);
+  const char *start =
+      "co=coroutine.create(function() coroutine.yield(42); return 9 end); "
+      "ok,a=coroutine.resume(co)";
+  const char *finish = "ok2,b=coroutine.resume(co)";
+
+  ASSERT_NE(L, NULL);
+  MLuaOpenLibs(L);
+  ASSERT_EQ(MLuaDoString(L, start, StrLen(start), "vector-coro"), MLUA_OK);
+  ASSERT_EQ(MLuaGetIntVal(MLuaGetGlobal(L, "a")), 42);
+  MLuaGCCollect(L);
+  ASSERT_EQ(MLuaDoString(L, finish, StrLen(finish), "vector-coro"), MLUA_OK);
+  ASSERT_EQ(MLuaGetIntVal(MLuaGetGlobal(L, "b")), 9);
+  MLuaGCCollect(L);
+  MLuaFreeState(L);
+  ASSERT_EQ(counter.Outstanding, 0);
+}
+#endif
+
 /* ========================================================================== */
 /* Main                                                                       */
 /* ========================================================================== */
@@ -229,6 +421,13 @@ int main(void) {
 
   printf("\nMemory Statistics:\n");
   RUN_TEST(MemoryStats);
+  RUN_TEST(CheckedSizeArithmetic);
+  RUN_TEST(VectorGC_ReclaimsAndFreesState);
+  RUN_TEST(VectorGC_ReusesWithoutFreeFunction);
+  RUN_TEST(VectorGC_FailedBytecodeLoadReclaimed);
+#if MLUA_ENABLE_COMPILER
+  RUN_TEST(VectorGC_CoroutineBuffersSurvive);
+#endif
 
   printf("\n========================\n");
   printf("Results: %d passed, %d failed\n", TestsPassed, TestsFailed);

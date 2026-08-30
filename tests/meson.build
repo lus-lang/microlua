@@ -75,6 +75,12 @@ if compiler_enabled
         suite: ['cli', 'security'],
     )
 
+    test('large_args_build', python_prog,
+        args: [files('large_args_build.py'), meson.project_source_root()],
+        suite: ['cli', 'security'],
+        timeout: 120,
+    )
+
     test('gc_pressure', python_prog,
         args: [files('gc_pressure.py'), mlua_exe],
         suite: ['cli', 'gc'],

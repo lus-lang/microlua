@@ -86,7 +86,8 @@ struct MLuaCClosure {
 /*
  * Create a new Lua closure from a prototype.
  */
-MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto, U8 numUpvalues);
+MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto,
+                            Size numUpvalues);
 
 /*
  * Create a new C closure.
