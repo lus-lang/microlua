@@ -9,6 +9,7 @@
 #include "MLuaFunc.h"
 #include "MLuaParse.h"
 #include "MLuaVM.h"
+#include "MLuaInternal.h"
 #include <stdio.h>
 
 static int TestsPassed = 0;
@@ -227,11 +228,48 @@ TEST(CResultCountValidated) {
 /* Main                                                                       */
 /* ========================================================================== */
 
+#if MLUA_INT_MOD_MAGIC
+/* The fastmod remainder equals C's truncated % across signs, divisor
+ * switches (the per-state cache) and the extremes */
+TEST(ModMagicMatchesTruncatedMod) {
+  static U8 heap[16 * 1024] MLUA_ALIGNAS(MLUA_ALIGNMENT);
+  MLuaState *L = MLuaStateInit(heap, sizeof(heap));
+  static const I32 divisors[] = {1, -1, 3, -3, 7, 10, -9, 100, 641, 65537,
+                                 2147483647, -2147483647, MLUA_INT_MIN, 6, 12};
+  U32 x = 12345u;
+  Size i;
+  I32 a;
+  int n;
+  for (i = 0; i < sizeof(divisors) / sizeof(divisors[0]); i++) {
+    I32 d = divisors[i];
+    for (a = -3000; a <= 3000; a++) {
+      ASSERT_EQ(MLuaIntModMagic(L, a, d), a % d);
+    }
+    if (d != -1) {
+      ASSERT_EQ(MLuaIntModMagic(L, MLUA_INT_MIN, d), MLUA_INT_MIN % d);
+    }
+    ASSERT_EQ(MLuaIntModMagic(L, MLUA_INT_MAX, d), MLUA_INT_MAX % d);
+  }
+  for (n = 0; n < 200000; n++) { /* xorshift: random pairs */
+    I32 d;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    a = (I32)x;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    d = (I32)(x >> (x & 31));
+    if (d == 0 || (d == -1 && a == MLUA_INT_MIN)) continue;
+    ASSERT_EQ(MLuaIntModMagic(L, a, d), a % d);
+  }
+}
+#endif
+
 int main(void) {
   printf("MicroLua VM Tests\n");
   printf("=================\n\n");
 
   printf("Stack Operations:\n");
+#if MLUA_INT_MOD_MAGIC
+  RUN_TEST(ModMagicMatchesTruncatedMod);
+#endif
   RUN_TEST(StackPushPop);
   RUN_TEST(StackIndexing);
 

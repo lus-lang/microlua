@@ -127,7 +127,7 @@ static int StringChar(MLuaState *L) {
   for (i = 0; i < top; i++) {
     Size n = MLuaUTF8Encode((U32)MLuaGetIntVal(MLuaGetStack(L, i + 1)), tmp);
     if (!MLuaSizeAdd(total, n, &total)) {
-      L->ErrorMsg = "string too long";
+      L->ErrorMsg = MLUA_E(39, "string too long");
       return -1;
     }
   }
@@ -152,11 +152,14 @@ static int StringChar(MLuaState *L) {
 #if MLUA_ENABLE_DUMP
 static int StringDump(MLuaState *L) {
   MLuaValue func = MLuaGetStack(L, 1);
+  /* string.dump(f [, strip]): strip drops source names and line maps */
+  unsigned flags = IsTruthy(MLuaGetStack(L, 2)) ? MLUA_DUMP_STRIP : 0;
   Size size;
   MLuaStringBuilder builder;
   char *buf;
 
-  size = MLuaDumpFunction(L, func, NULL, 0);
+  size = MLuaDumpFunctionOpts(L, func, NULL, 0, MLUA_BYTECODE_ENDIAN_LITTLE,
+                              flags);
   if (size == 0) {
     MLuaPush(L, MLUA_NIL);
     MLuaPush(L, MLuaStringNew(L, "cannot dump C functions", 23));
@@ -167,6 +170,9 @@ static int StringDump(MLuaState *L) {
     MLuaPush(L, MLuaStringNew(L, "string too long", 15));
     return 2;
   }
+  if (size == MLUA_DUMP_NOMEM) {
+    return -1; /* L->ErrorMsg = MLUA_E(4, "out of memory") */
+  }
 
   buf = MLuaStringBuilderBegin(L, &builder, size);
   if (!buf) {
@@ -175,8 +181,9 @@ static int StringDump(MLuaState *L) {
     return 2;
   }
 
-  if (MLuaDumpFunction(L, func, buf, size) != size) {
-    L->ErrorMsg = "dump size changed";
+  if (MLuaDumpFunctionOpts(L, func, buf, size, MLUA_BYTECODE_ENDIAN_LITTLE,
+                           flags) != size) {
+    L->ErrorMsg = MLUA_E(152, "dump size changed");
     return -1;
   }
   return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
@@ -612,12 +619,12 @@ static int StringFormat(MLuaState *L) {
   buf = MLuaStringBuilderBegin(L, &builder, len);
   if (!buf) return -1;
   if (!MLuaSizeAdd(len, 1, &capacity)) {
-    L->ErrorMsg = "format too large";
+    L->ErrorMsg = MLUA_E(3, "format too large");
     return -1;
   }
   written = MLuaFormat(L, fmt, fmtlen, args, nargs, buf, capacity);
   if (written != len) {
-    L->ErrorMsg = "format size changed";
+    L->ErrorMsg = MLUA_E(153, "format size changed");
     return -1;
   }
   return PushBuiltString(L, MLuaStringBuilderFinish(L, &builder));
@@ -795,7 +802,7 @@ static Bool ParsePackCount(MLuaState *L, const char *fmt, Size fmtlen,
   while (*fi < fmtlen && fmt[*fi] >= '0' && fmt[*fi] <= '9') {
     Size digit = (Size)(fmt[*fi] - '0');
     if (n > ((Size)-1 - digit) / 10) {
-      L->ErrorMsg = "format too large";
+      L->ErrorMsg = MLUA_E(3, "format too large");
       return FALSE;
     }
     n = n * 10 + digit;
@@ -814,7 +821,7 @@ static Bool PackU64Value(MLuaState *L, MLuaValue value, U64 *out) {
   number = MLuaToNumber(value);
   if (MathIsNan(number) || MathIsInf(number) || number < 0.0 ||
       number >= 18446744073709551616.0) {
-    L->ErrorMsg = "pack integer out of range";
+    L->ErrorMsg = MLUA_E(154, "pack integer out of range");
     return FALSE;
   }
   *out = (U64)number;
@@ -853,7 +860,7 @@ static int StringPack(MLuaState *L) {
       Size slen;
       GetStrArg(L, argIdx++, &slen);
       if (!MLuaSizeAdd(slen, 1, &add)) {
-        L->ErrorMsg = "format too large";
+        L->ErrorMsg = MLUA_E(3, "format too large");
         return -1;
       }
       break;
@@ -862,7 +869,7 @@ static int StringPack(MLuaState *L) {
       break;
     }
     if (!MLuaSizeAdd(total, add, &total)) {
-      L->ErrorMsg = "format too large";
+      L->ErrorMsg = MLUA_E(3, "format too large");
       return -1;
     }
   }
@@ -1024,7 +1031,7 @@ static int StringRep(MLuaState *L) {
 
   /* Measure once, then build the final interned object directly. */
   if (!MLuaSizeMul(len, (Size)n, &total)) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return -1;
   }
   buf = MLuaStringBuilderBegin(L, &builder, total);

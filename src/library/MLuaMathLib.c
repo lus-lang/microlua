@@ -10,6 +10,18 @@
 #include "../MLuaString.h"
 #include "../MLuaVM.h"
 
+/* MLUA_FAST_MATH: approximate (lossy, bounded) sqrt/exp/log */
+#if MLUA_FAST_MATH
+#include "MLuaFastMath.h"
+#define LibSqrt MLuaFastSqrt
+#define LibExp MLuaFastExp
+#define LibLog MLuaFastLog
+#else
+#define LibSqrt MathSqrt
+#define LibExp MathExp
+#define LibLog MathLog
+#endif
+
 /* Simple PRNG state for math.random */
 static U64 RandomState = 1;
 
@@ -47,11 +59,11 @@ MATH1_ENTRY(MathAsinF, MathAsin(x))
 MATH1_ENTRY(MathCeilF, MathCeil(x))
 MATH1_ENTRY(MathCosF, MathCos(x))
 MATH1_ENTRY(MathDeg, x * (180.0 / MLUA_PI))
-MATH1_ENTRY(MathExpF, MathExp(x))
+MATH1_ENTRY(MathExpF, LibExp(x))
 MATH1_ENTRY(MathFloorF, MathFloor(x))
 MATH1_ENTRY(MathRad, x * (MLUA_PI / 180.0))
 MATH1_ENTRY(MathSinF, MathSin(x))
-MATH1_ENTRY(MathSqrtF, MathSqrt(x))
+MATH1_ENTRY(MathSqrtF, LibSqrt(x))
 MATH1_ENTRY(MathTanF, MathTan(x))
 MATH1_ENTRY(MathCoshF, MathCosh(x))
 MATH1_ENTRY(MathSinhF, MathSinh(x))
@@ -129,9 +141,9 @@ static int MathLogF(MLuaState *L) {
   int top = MLuaGetTop(L);
   if (top >= 2) {
     double base = GetArg(L, 2);
-    MLuaPush(L, MLuaMakeNumber(L, MathLog(x) / MathLog(base)));
+    MLuaPush(L, MLuaMakeNumber(L, LibLog(x) / LibLog(base)));
   } else {
-    MLuaPush(L, MLuaMakeNumber(L, MathLog(x)));
+    MLuaPush(L, MLuaMakeNumber(L, LibLog(x)));
   }
   return 1;
 }

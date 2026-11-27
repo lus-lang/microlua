@@ -57,6 +57,34 @@ TEST(Keywords) {
   ASSERT_EQ(MLuaLexNext(&lex), TK_EOF);
 }
 
+/* The perfect-hash keyword lookup: every keyword in every slot, and names
+ * that share a keyword's slot key (same first/last byte and length) or are
+ * prefixes/extensions of one stay identifiers. */
+TEST(AllKeywordsAndNearMisses) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaLexer lex;
+  const char *src = "and break do else elseif end false for function if in "
+                    "local nil not or repeat return then true until while "
+                    "aed brrak dn ense elsrif ead fause fir funktion iff i "
+                    "lozal nol nat ar repeet retorn thin tuue untel whale "
+                    "an ends whiles functions elsei x ifx _if IF End";
+  static const MLuaTokenType expect[] = {
+      TK_AND,    TK_BREAK, TK_DO,     TK_ELSE,   TK_ELSEIF, TK_END,
+      TK_FALSE,  TK_FOR,   TK_FUNCTION, TK_IF,   TK_IN,     TK_LOCAL,
+      TK_NIL,    TK_NOT,   TK_OR,     TK_REPEAT, TK_RETURN, TK_THEN,
+      TK_TRUE,   TK_UNTIL, TK_WHILE};
+  int i;
+
+  MLuaLexInit(&lex, L, src, StrLen(src));
+  for (i = 0; i < (int)(sizeof(expect) / sizeof(expect[0])); i++) {
+    ASSERT_EQ(MLuaLexNext(&lex), expect[i]);
+  }
+  for (i = 0; i < 31; i++) {
+    ASSERT_EQ(MLuaLexNext(&lex), TK_NAME);
+  }
+  ASSERT_EQ(MLuaLexNext(&lex), TK_EOF);
+}
+
 TEST(Numbers) {
   MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
   MLuaLexer lex;
@@ -183,12 +211,30 @@ TEST(UTF8Identifiers) {
 /* Main                                                                       */
 /* ========================================================================== */
 
+TEST(PeekPreservesToken) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaLexer lex;
+  const char *src = "first 42 last";
+  MLuaLexInit(&lex, L, src, StrLen(src));
+  ASSERT_EQ(MLuaLexNext(&lex), TK_NAME);
+  ASSERT_EQ(MLuaLexPeek(&lex), TK_NUMBER);
+  ASSERT_EQ(lex.Token.Type, TK_NAME);
+  ASSERT_EQ(MLuaLexPeek(&lex), TK_NUMBER);
+  ASSERT_EQ(lex.Token.Type, TK_NAME);
+  ASSERT_EQ(MLuaLexNext(&lex), TK_NUMBER);
+  ASSERT_EQ(MLuaLexNext(&lex), TK_NAME);
+  ASSERT_EQ(MLuaLexPeek(&lex), TK_EOF);
+  ASSERT_EQ(lex.Token.Type, TK_NAME);
+  ASSERT_EQ(MLuaLexNext(&lex), TK_EOF);
+}
+
 int main(void) {
   printf("MicroLua Lexer Tests\n");
   printf("====================\n\n");
 
   printf("Token Types:\n");
   RUN_TEST(Keywords);
+  RUN_TEST(AllKeywordsAndNearMisses);
   RUN_TEST(Numbers);
   RUN_TEST(Strings);
   RUN_TEST(Operators);
@@ -196,6 +242,7 @@ int main(void) {
   RUN_TEST(Identifiers);
   RUN_TEST(Delimiters);
   RUN_TEST(UTF8Identifiers);
+  RUN_TEST(PeekPreservesToken);
 
   printf("\n====================\n");
   printf("Results: %d passed, %d failed\n", TestsPassed, TestsFailed);

@@ -23,6 +23,13 @@ typedef struct {
   Bool LongJumps;    /* Emit long-form forward jumps (set on the re-parse
                         after a short I8 jump offset overflowed) */
   int ParseDepth;    /* Guard recursive-descent parser stack depth */
+  /* Sealed libraries (MLuaSealLibraries): a library name whose `.field`
+   * the suffix parser resolves next (nothing emitted yet), and whether the
+   * prefix starts a statement (a field followed by = or , is a store) */
+  MLuaValue PendingLib;
+  const char *PendingLibName;
+  Size PendingLibLen;
+  Bool StatPrefix;
 } MLuaParser;
 
 /* ========================================================================== */

@@ -11,6 +11,9 @@
  *       --memory-limit N  Limit memory to N bytes
  *       --no-column       No column in debug info
  *   -o FILE               Save bytecode to FILE
+ *   -s                    With -o: strip debug info (sources, line maps)
+ *   --seal                Seal the libraries (MLuaSealLibraries) before
+ *                         running: read-only globals, compile-time binding
  *   -v, --version         Print version
  */
 
@@ -143,6 +146,8 @@ static void PrintHelp(const char *progname) {
   printf("      --no-column       No column in debug info\n");
 #if MLUA_ENABLE_COMPILER
   printf("  -o FILE               Save bytecode to FILE\n");
+  printf("  -s                    With -o: strip debug info\n");
+  printf("  --seal                Seal the standard libraries (read-only)\n");
 #endif
   printf("  -v, --version         Print version\n");
 }
@@ -151,6 +156,20 @@ static void PrintVersion(void) {
   printf("%s\n", MLUA_VERSION);
   printf("%s\n", MLUA_COPYRIGHT);
 }
+
+/* Error codes back to text (MLUA_ERROR_CODES builds raise "E<n>") */
+#include "MLuaErrors.h"
+static const char *ReplErrorText(unsigned code) {
+#define MLUA_ERROR_CASE(n, text)                                               \
+  case n:                                                                      \
+    return text;
+  switch (code) { MLUA_ERROR_TABLE(MLUA_ERROR_CASE) }
+#undef MLUA_ERROR_CASE
+  return NULL;
+}
+
+static Bool StripDebug = FALSE; /* -s */
+static Bool SealLibs = FALSE;   /* --seal */
 
 static int WriteBytecode(MLuaState *L, const char *source, Size len,
                          const char *name, const char *outputFile) {
@@ -166,7 +185,7 @@ static int WriteBytecode(MLuaState *L, const char *source, Size len,
   status = MLuaLoadString(L, source, len, name);
   if (status != MLUA_OK) {
     if (L->ErrorMsg) {
-      fprintf(stderr, "%s: Error: %s\n", name, L->ErrorMsg);
+      fprintf(stderr, "%s: Error: %s\n", name, MLuaErrorText(L, L->ErrorMsg));
     } else {
       fprintf(stderr, "%s: Error: compile error\n", name);
     }
@@ -174,8 +193,9 @@ static int WriteBytecode(MLuaState *L, const char *source, Size len,
   }
 
   func = MLuaPop(L);
-  size = MLuaDumpFunction(L, func, NULL, 0);
-  if (size == 0) {
+  size = MLuaDumpFunctionOpts(L, func, NULL, 0, MLUA_BYTECODE_ENDIAN_LITTLE,
+                              StripDebug ? MLUA_DUMP_STRIP : 0);
+  if (size == 0 || size == (Size)-1 || size == MLUA_DUMP_NOMEM) {
     fprintf(stderr, "Error: cannot dump bytecode\n");
     return 1;
   }
@@ -185,7 +205,8 @@ static int WriteBytecode(MLuaState *L, const char *source, Size len,
     fprintf(stderr, "Error: out of memory\n");
     return 1;
   }
-  MLuaDumpFunction(L, func, buf, size);
+  MLuaDumpFunctionOpts(L, func, buf, size, MLUA_BYTECODE_ENDIAN_LITTLE,
+                       StripDebug ? MLUA_DUMP_STRIP : 0);
 
   out = fopen(outputFile, "wb");
   if (!out) {
@@ -257,9 +278,9 @@ static void RunInteractive(MLuaState *L) {
       if (L->ErrorMsg) {
         if (L->ErrorLine > 0) {
           fprintf(stderr, "[line %llu]: Error: %s\n",
-                  (unsigned long long)L->ErrorLine, L->ErrorMsg);
+                  (unsigned long long)L->ErrorLine, MLuaErrorText(L, L->ErrorMsg));
         } else {
-          fprintf(stderr, "Error: %s\n", L->ErrorMsg);
+          fprintf(stderr, "Error: %s\n", MLuaErrorText(L, L->ErrorMsg));
         }
         /* Print stacktrace if available */
         if (L->StackTrace && L->StackTrace[0] != '\0') {
@@ -335,6 +356,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: -I requires a compiler-enabled build\n");
         return 1;
 #endif
+      } else if (strcmp(arg, "-s") == 0) {
+        StripDebug = TRUE;
+      } else if (strcmp(arg, "--seal") == 0) {
+        SealLibs = TRUE;
       } else if (strcmp(arg, "-o") == 0) {
 #if MLUA_ENABLE_COMPILER
         if (i + 1 < argc) {
@@ -405,6 +430,12 @@ int main(int argc, char **argv) {
    * the README: the repl provides these) */
   MLuaOpenLibs(L);
   MLuaOpenStdLib(L);
+  MLuaSetErrorText(L, ReplErrorText);
+  if (SealLibs && MLuaSealLibraries(L) != MLUA_OK) {
+    fprintf(stderr, "Error: %s\n",
+            L->ErrorMsg ? MLuaErrorText(L, L->ErrorMsg) : "seal failed");
+    return 1;
+  }
 
   /* Set up arg table */
   {
@@ -498,9 +529,9 @@ int main(int argc, char **argv) {
       if (L->ErrorMsg) {
         if (L->ErrorLine > 0) {
           fprintf(stderr, "[line %llu]: Error: %s\n",
-                  (unsigned long long)L->ErrorLine, L->ErrorMsg);
+                  (unsigned long long)L->ErrorLine, MLuaErrorText(L, L->ErrorMsg));
         } else {
-          fprintf(stderr, "Error: %s\n", L->ErrorMsg);
+          fprintf(stderr, "Error: %s\n", MLuaErrorText(L, L->ErrorMsg));
         }
         /* Print stacktrace if available */
         if (L->StackTrace && L->StackTrace[0] != '\0') {
@@ -529,9 +560,9 @@ int main(int argc, char **argv) {
       if (L->ErrorMsg) {
         if (L->ErrorLine > 0) {
           fprintf(stderr, "%s:%llu: Error: %s\n", scriptFile,
-                  (unsigned long long)L->ErrorLine, L->ErrorMsg);
+                  (unsigned long long)L->ErrorLine, MLuaErrorText(L, L->ErrorMsg));
         } else {
-          fprintf(stderr, "%s: Error: %s\n", scriptFile, L->ErrorMsg);
+          fprintf(stderr, "%s: Error: %s\n", scriptFile, MLuaErrorText(L, L->ErrorMsg));
         }
         /* Print stacktrace if available */
         if (L->StackTrace && L->StackTrace[0] != '\0') {
@@ -558,9 +589,6 @@ int main(int argc, char **argv) {
     printf("EvalStack:    %llu (top=%llu)\n",
            (unsigned long long)L->EvalStackSize,
            (unsigned long long)L->EvalTop);
-    printf("Locals:       %llu (base=%llu)\n",
-           (unsigned long long)L->LocalsSize,
-           (unsigned long long)L->LocalsBase);
     printf("Args:         %llu (count=%llu)\n", (unsigned long long)L->ArgsSize,
            (unsigned long long)L->ArgsCount);
     printf("Strings:      %llu\n", (unsigned long long)L->StringTableCount);

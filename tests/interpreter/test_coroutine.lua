@@ -326,4 +326,229 @@ test.describe("multi-result semantics", function()
     end)
 end)
 
+test.describe("dead coroutine ownership", function()
+    test.it("preserves returned closures and repeated close results", function()
+        local co = coroutine.create(function()
+            local n = 41
+            return function() n = n + 1; return n end
+        end)
+        local ok, f = coroutine.resume(co)
+        test.expect(ok).toBe(true)
+        test.expect(f()).toBe(42)
+        test.expect(coroutine.status(co)).toBe("dead")
+        test.expect(coroutine.close(co)).toBe(true)
+        test.expect(coroutine.close(co)).toBe(true)
+        test.expect(f()).toBe(43)
+        test.expect(coroutine.resume(co)).toBe(false)
+    end)
+
+    test.it("preserves errors and escaped values after close", function()
+        local f
+        local co = coroutine.create(function()
+            local t = {42}
+            f = function() return t[1] end
+            error("retained-error")
+        end)
+        local ok, msg = coroutine.resume(co)
+        test.expect(ok).toBe(false)
+        local closed, err = coroutine.close(co)
+        test.expect(closed).toBe(false)
+        test.expect(err).toBe(msg)
+        closed, err = coroutine.close(co)
+        test.expect(closed).toBe(false)
+        test.expect(err).toBe(msg)
+        test.expect(f()).toBe(42)
+    end)
+end)
+
+test.describe("growable coroutine stacks", function()
+    test.it("recurses far past the initial frame capacity", function()
+        local function depth(n) if n == 0 then return 0 end return 1 + depth(n - 1) end
+        local co = coroutine.create(function(n) return depth(n) end)
+        local ok, v = coroutine.resume(co, 50)
+        test.expect(ok).toBe(true)
+        test.expect(v).toBe(50)
+    end)
+
+    test.it("keeps open upvalues valid when locals grow", function()
+        -- Each level captures a local, then a deeper call grows the locals
+        -- stack; every closure must still see (and update) its own slot.
+        local getters = {}
+        local function nest(n)
+            local mine = n * 10
+            getters[n] = function(d) mine = mine + (d or 0); return mine end
+            if n < 40 then nest(n + 1) end
+            coroutine.yield(n)
+            return mine
+        end
+        local co = coroutine.create(function() return nest(1) end)
+        local ok, v = coroutine.resume(co)
+        test.expect(ok).toBe(true)
+        test.expect(v).toBe(40)
+        for i = 1, 40 do test.expect(getters[i]()).toBe(i * 10) end
+        test.expect(getters[7](3)).toBe(73)
+        -- unwind every level: each returns its (possibly updated) local
+        local last
+        for _ = 1, 40 do ok, last = coroutine.resume(co) end
+        test.expect(ok).toBe(true)
+        test.expect(last).toBe(10)
+        test.expect(getters[7]()).toBe(73)
+    end)
+
+    test.it("passes many arguments, yields and results", function()
+        local co = coroutine.create(function(...)
+            local n = select("#", ...)
+            local back = {coroutine.yield(...)}
+            return n, #back, table.unpack(back)
+        end)
+        -- 24 values: past every initial coroutine capacity, within the
+        -- main thread's argument arena (the varargs plus select's copy)
+        local args = {}
+        for i = 1, 24 do args[i] = i end
+        local res = {coroutine.resume(co, table.unpack(args))}
+        test.expect(res[1]).toBe(true)
+        test.expect(#res).toBe(25)
+        test.expect(res[25]).toBe(24)
+        local fin = {coroutine.resume(co, table.unpack(args, 1, 20))}
+        test.expect(fin[1]).toBe(true)
+        test.expect(fin[2]).toBe(24)
+        test.expect(fin[3]).toBe(20)
+        test.expect(fin[23]).toBe(20)
+    end)
+
+    test.it("grows a coroutine resumer receiving many values", function()
+        local inner = coroutine.create(function()
+            local t = {}
+            for i = 1, 45 do t[i] = i * 2 end
+            coroutine.yield(table.unpack(t))
+            return table.unpack(t, 1, 20)
+        end)
+        local outer = coroutine.create(function()
+            local a = {coroutine.resume(inner)}
+            local b = {coroutine.resume(inner)}
+            return #a, a[46], #b, b[21]
+        end)
+        local ok, na, last, nb, lastb = coroutine.resume(outer)
+        test.expect(ok).toBe(true)
+        test.expect(na).toBe(46)
+        test.expect(last).toBe(90)
+        test.expect(nb).toBe(21)
+        test.expect(lastb).toBe(40)
+    end)
+
+    test.it("expands varargs beyond the initial eval capacity", function()
+        -- pass's VARARG pushes 23 values onto a 16-slot initial stack;
+        -- every frame copies its varargs, so stay inside the 64-slot
+        -- argument arena (20 + 20 + 23).
+        local function count(...) local t = {...} return #t, t[#t] end
+        local function pass(...) return count(1, 2, 3, ...) end
+        local co = coroutine.create(function(...) return pass(...) end)
+        local args = {}
+        for i = 1, 20 do args[i] = i * 3 end
+        local ok, n, last = coroutine.resume(co, table.unpack(args))
+        test.expect(ok).toBe(true)
+        test.expect(n).toBe(23)
+        test.expect(last).toBe(60)
+    end)
+
+    test.it("survives growth inside a C callback", function()
+        -- table.sort calls back into Lua; the comparator recurses deeply,
+        -- growing the coroutine's stacks while sort's C frame is live.
+        local function deep(n, a, b) if n == 0 then return a < b end return deep(n - 1, a, b) end
+        local co = coroutine.create(function()
+            local t = {}
+            for i = 1, 30 do t[i] = (i * 7) % 31 end
+            local x = 5
+            local f = function() return x end
+            table.sort(t, function(a, b) return deep(30, a, b) end)
+            x = 6
+            return t[1], t[30], f()
+        end)
+        local ok, lo, hi, cap = coroutine.resume(co)
+        test.expect(ok).toBe(true)
+        test.expect(lo).toBe(1)
+        test.expect(hi).toBe(30)
+        test.expect(cap).toBe(6)
+    end)
+
+    test.it("bounds native recursion through nested resumes", function()
+        -- Every resume nests the interpreter on the C stack; coroutines are
+        -- cheap enough that the heap no longer bounds this first.
+        local depth = 0
+        local function nest(n)
+            depth = n
+            local ok, err = coroutine.resume(coroutine.create(nest), n + 1)
+            if not ok then error(err, 0) end
+        end
+        local ok, err = pcall(nest, 1)
+        test.expect(ok).toBe(false)
+        test.expect(err).toBe("C stack overflow")
+        test.expect(depth > 10).toBe(true)
+        -- and the state stays fully usable afterwards
+        local co = coroutine.create(function(a) return a * 2 end)
+        local ok2, v = coroutine.resume(co, 21)
+        test.expect(ok2).toBe(true)
+        test.expect(v).toBe(42)
+    end)
+
+    test.it("still reports overflow at the main thread's limits", function()
+        local function inf(n) return inf(n + 1) + 1 end
+        local co = coroutine.create(function() return inf(1) end)
+        local ok, err = coroutine.resume(co)
+        test.expect(ok).toBe(false)
+        test.expect(string.find(err, "overflow") ~= nil).toBe(true)
+    end)
+end)
+
+-- A call whose result count is fixed (a statement: none; an expression:
+-- one) compiles to CALL0/CALL1, which carries no ADJUST: a yield inside one
+-- must still normalize the resume values when the coroutine continues.
+test.describe("fixed-result calls across yields", function()
+    test.it("drops resume values at a statement yield", function()
+        local co = coroutine.create(function(a)
+            local before = a
+            coroutine.yield(1)
+            local after = before + 1
+            return before, after
+        end)
+        test.expect(select(2, coroutine.resume(co, 5))).toBe(1)
+        local ok, b, c = coroutine.resume(co, "x", "y", "z")
+        test.expect(ok).toBe(true)
+        test.expect(b).toBe(5)
+        test.expect(c).toBe(6)
+    end)
+
+    test.it("keeps exactly one resume value at an expression yield", function()
+        local co = coroutine.create(function()
+            local v = coroutine.yield()
+            local w = coroutine.yield()
+            local after = 7
+            return v, w, after
+        end)
+        coroutine.resume(co)
+        coroutine.resume(co, "first", "extra", "more")
+        local ok, v, w, after = coroutine.resume(co)
+        test.expect(ok).toBe(true)
+        test.expect(v).toBe("first")
+        test.expect(w).toBe(nil)
+        test.expect(after).toBe(7)
+    end)
+
+    test.it("normalizes through Lua frames between the call and the yield", function()
+        local function inner(x)
+            return coroutine.yield(x), "dropped"
+        end
+        local co = coroutine.create(function()
+            local r = inner(3)
+            inner(4)
+            return r
+        end)
+        test.expect(select(2, coroutine.resume(co))).toBe(3)
+        test.expect(select(2, coroutine.resume(co, "a", "b"))).toBe(4)
+        local ok, r = coroutine.resume(co, "c")
+        test.expect(ok).toBe(true)
+        test.expect(r).toBe("a")
+    end)
+end)
+
 assert(test.run())

@@ -23,9 +23,10 @@
 /* GC Reference (C-side safety mechanism)                                     */
 /* ========================================================================== */
 /*
- * When C code needs to hold references to Lua objects across
- * allocations (which may trigger GC), it must use GCRef handles.
- * These handles are updated automatically if objects move.
+ * C code holding values across Lua callbacks or explicit collection must
+ * root them in a live argument window or GCRef handle. Allocations alone
+ * only request collection at the next safepoint; they never move objects.
+ * Handles are updated automatically when their objects move.
  */
 
 struct MLuaGCRef {

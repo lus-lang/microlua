@@ -33,6 +33,8 @@ typedef enum {
   OP_LOADFALSE = 0x03, /* 1B: → false     : Push false */
   OP_LOADINT = 0x04,   /* 2B: B → int     : Push signed 8-bit integer B */
   OP_LOADK = 0x05,     /* 2B: B → val     : Push constants[B] */
+  OP_LOADKX = 0x07,   /* 2B: B hi → val  : Pop int hi, push K[hi*256+B]
+                          (constants past 255; hi from a LOADINT) */
 
   /* ===== Locals (0x10-0x11) ===== */
   OP_GETLOCAL = 0x10,       /* 2B: B → val       : Push locals[B] */
@@ -108,6 +110,17 @@ typedef enum {
   OP_LE = 0x33,  /* 1B: a b → bool : Push a <= b */
   OP_NEQ = 0x34, /* 1B: a b → bool : Push a ~= b */
 
+  /* ===== Calls with a fixed result count (0x35-0x36, bytecode v8) =====
+   * CALL B followed by ADJUST 0 / ADJUST 1, fused by MLuaRelaxCode: the
+   * callee's frame records the count and its return normalizes to it. */
+  OP_CALL0 = 0x35, /* 2B: B fn args →     : Call with B args, no results */
+  OP_CALL1 = 0x36, /* 2B: B fn args → v   : Call with B args, one result */
+  /* Sealed-library intrinsic (bytecode v9): CALL1 of the library function
+   * MLuaIntrinsics[B] with its fixed arity, run inline when the arguments
+   * take the fast path and as that very call otherwise. Only compiled, and
+   * only loadable, under MLuaSealLibraries. */
+  OP_INTRINSIC = 0x37, /* 2B: B fn args → v */
+
   /* ===== Arithmetic (0x40-0x48) ===== */
   OP_ADD = 0x40,  /* 1B: a b → res : a + b */
   OP_SUB = 0x41,  /* 1B: a b → res : a - b */
@@ -166,12 +179,66 @@ typedef enum {
   OP_COUNT
 } MLuaOpCode;
 
+/* Library functions the compiler may lower to OP_INTRINSIC (operand =
+ * index). Each returns exactly one value for these arities. */
+#define MLUA_INTRINSIC_ABS 0
+#define MLUA_INTRINSIC_FLOOR 1
+#define MLUA_INTRINSIC_CEIL 2
+#define MLUA_INTRINSIC_SQRT 3
+#define MLUA_INTRINSIC_MIN 4
+#define MLUA_INTRINSIC_MAX 5
+#define MLUA_INTRINSIC_BYTE1 6 /* string.byte(s) */
+#define MLUA_INTRINSIC_BYTE2 7 /* string.byte(s, i) */
+#define MLUA_INTRINSIC_LEN 8   /* string.len(s) */
+#define MLUA_INTRINSIC_COUNT 9
+
+typedef struct {
+  const char *Lib;  /* library table name */
+  const char *Name; /* field */
+  U8 Arity;
+} MLuaIntrinsicInfo;
+
+extern const MLuaIntrinsicInfo MLuaIntrinsics[MLUA_INTRINSIC_COUNT];
+
+/*
+ * Short forms (bytecode v8): 1-byte encodings of the most common 2-byte
+ * instructions with the operand folded into the opcode. The compiler always
+ * emits the long forms (every peephole sees one canonical shape);
+ * MLuaRelaxCode rewrites them once a function is complete. Tools that walk
+ * code must decode through MLuaDecodeInstr, which reports the long form.
+ * Short LOADINT covers -1..14; every other family covers 0..count-1.
+ */
+#define MLUA_SOP_GETGLOBAL_K 0x83     /* 0x83-0x8A: GETGLOBAL_K 0-7 */
+#define MLUA_SOP_SETFIELD_K 0x8B      /* 0x8B-0x8E: SETFIELD_K 0-3 */
+#define MLUA_SOP_GETLOCAL 0x90        /* 0x90-0x9F: GETLOCAL 0-15 */
+#define MLUA_SOP_SETLOCAL 0xA0        /* 0xA0-0xAF: SETLOCAL 0-15 */
+#define MLUA_SOP_LOADK 0xB0           /* 0xB0-0xBF: LOADK 0-15 */
+#define MLUA_SOP_GETFIELD_K 0xC0      /* 0xC0-0xCF: GETFIELD_K 0-15 */
+#define MLUA_SOP_LOADINT 0xD0         /* 0xD0-0xDF: LOADINT -1..14 */
+#define MLUA_SOP_CLEARLOCAL 0xE0      /* 0xE0-0xE7: CLEARLOCAL 0-7 */
+#define MLUA_SOP_GETUPVAL 0xE8        /* 0xE8-0xEF: GETUPVAL 0-7 */
+#define MLUA_SOP_CALL 0xF0            /* 0xF0-0xF7: CALL 0-7 */
+#define MLUA_SOP_ADJUST 0xF8          /* 0xF8-0xFB: ADJUST 0-3 */
+#define MLUA_SOP_GETLOCAL_CLEAR 0xFC  /* 0xFC-0xFF: GETLOCAL_CLEAR 0-3 */
+#define MLUA_SOP_CALL0 0x38           /* 0x38-0x3F: CALL0 0-7 */
+#define MLUA_SOP_CALL1 0x79           /* 0x79-0x7F: CALL1 0-6 */
+
+/*
+ * Decode the instruction at code[pc] in its canonical (long) form: returns
+ * the long opcode, stores its operand in *b (short LOADINT yields the
+ * operand byte the long form would carry), and its encoded length in *size
+ * (0 for an invalid opcode, or one whose operand runs past codeSize).
+ */
+MLuaOpCode MLuaDecodeInstr(const U8 *code, Size pc, Size codeSize, U8 *b,
+                           Size *size);
+
 /* ========================================================================== */
 /* Instruction Size Helpers                                                   */
 /* ========================================================================== */
 
 /*
- * Get the byte size of an instruction (exactly 1 or 2 bytes; 0 is invalid)
+ * Get the byte size of an instruction (exactly 1 or 2 bytes; 0 is invalid).
+ * Accepts any opcode byte, short forms included.
  */
 Size MLuaOpSize(MLuaOpCode op);
 
@@ -188,49 +255,62 @@ typedef struct {
 /* Function prototype - stored in GC heap */
 typedef struct MLuaProto MLuaProto;
 struct MLuaProto {
-  /* Code (variable-length bytecode). Sizes are MLuaIdx: the emitter flags
-   * "function too large" and the loader rejects oversized section counts,
-   * so these never exceed MLUA_IDX_MAX. Buffer CAPACITIES live in
-   * MLuaFuncState: only the emitter grows these arrays, so keeping the cap
-   * here would store dead bytes in every proto for the program's lifetime. */
-  U8 *Code;         /* Bytecode bytes */
-  MLuaIdx CodeSize; /* Number of bytes */
-
-  /* Constants */
-  MLuaValue *Constants;  /* Constant pool (k) */
-  MLuaIdx ConstantsSize; /* Number of constants */
-
-  /* Nested prototypes */
-  MLuaProto **Protos; /* Nested function prototypes */
-  MLuaIdx ProtosSize; /* Number of nested prototypes */
-
-  /* Upvalues */
+  /* Pointers first, then counters, then bytes: no padding holes on either
+   * word size. Sizes are MLuaIdx: the emitter flags "function too large"
+   * and the loader rejects oversized section counts, so these never exceed
+   * MLUA_IDX_MAX. Buffer CAPACITIES live in MLuaFuncState: only the
+   * emitter grows these arrays, so keeping the cap here would store dead
+   * bytes in every proto for the program's lifetime. */
+  U8 *Code;                /* Bytecode bytes */
+  MLuaValue *Constants;    /* Constant pool (k) */
+  struct MLuaProto **Protos; /* Nested function prototypes */
   MLuaUpvalDesc *Upvalues; /* Upvalue descriptions */
-  MLuaIdx UpvaluesSize;    /* Number of upvalues */
+  MLuaValue Source;        /* Source file name (debug info) */
+#if MLUA_ENABLE_LINEINFO
+  /*
+   * Line map: encoded (PC, Line) pairs for accurate line lookup.
+   * Each entry marks "from PC onwards, we're at Line".
+   * Sorted by PC.
+   */
+  U8 *LineMap; /* (PC delta, zigzag line delta) LEB128 pairs; same bytes on disk */
+#endif
+
+  MLuaIdx CodeSize;      /* Number of bytes */
+  MLuaIdx ConstantsSize; /* Number of constants */
+  MLuaIdx ProtosSize;    /* Number of nested prototypes */
+  MLuaIdx UpvaluesSize;  /* Number of upvalues */
+#if MLUA_ENABLE_LINEINFO
+  U32 LineMapSize; /* Encoded bytes, not entry count; capacity in FuncState */
+#endif
+  MLUA_LINE_T LineDefined; /* Line where function starts */
 
   /* Function info */
   U8 NumParams;    /* Number of fixed parameters */
   U8 NumLocals;    /* Number of local variable slots to reserve */
   U8 IsVararg;     /* Has ... parameter? */
   U8 MaxStackSize; /* Maximum stack depth needed */
-
-  /* Debug info (optional, can be stripped) */
-  MLuaValue Source;        /* Source file name */
-  MLUA_LINE_T LineDefined; /* Line where function starts */
-
-#if MLUA_ENABLE_LINEINFO
-  /*
-   * Line map: Array of (PC, Line) pairs for accurate line lookup.
-   * Each entry marks "from PC onwards, we're at Line".
-   * Sorted by PC.
-   */
-  struct {
-    MLUA_LINE_T PC;
-    MLUA_LINE_T Line;
-  } *LineMap;
-  MLuaIdx LineMapSize; /* Number of entries (capacity lives in MLuaFuncState) */
-#endif
 };
+
+/*
+ * A packed prototype is ONE heap object: the struct followed by its
+ * constants, child pointers, code, upvalue descriptors and line map (the
+ * part pointers aim inside it; the header carries GCFLAG_PACKED and the GC
+ * moves the parts with the struct). Saves a header plus alignment padding
+ * per part. Loaded chunks are always packed; the compiler packs a finished
+ * function whose parts total at most MLUA_PROTO_PACK_LIMIT bytes (a larger
+ * one keeps its separate buffers rather than pay a transient copy).
+ */
+MLuaProto *MLuaProtoNewPacked(MLuaState *L, Size codeSize, Size nConstants,
+                              Size nUpvalues, Size nProtos, Size lineMapSize);
+/* Same, but the code and line map stay OUTSIDE the object (execute in
+ * place: the caller points Code/LineMap into an immutable image that
+ * outlives the prototype); only the sizes are recorded. */
+MLuaProto *MLuaProtoNewPackedExternal(MLuaState *L, Size codeSize,
+                                      Size nConstants, Size nUpvalues,
+                                      Size nProtos, Size lineMapSize);
+MLuaProto *MLuaPackProto(MLuaState *L, MLuaProto *p);
+Size MLuaPackedProtoBytes(Size codeSize, Size nConstants, Size nUpvalues,
+                          Size nProtos, Size lineMapSize);
 
 /* Get prototype pointer from GC object data */
 #define MLUA_PROTOHEADER(gch) ((MLuaProto *)MLUA_OBJDATA(gch))
@@ -264,13 +344,19 @@ struct MLuaFuncState {
    * compare-branch fusion's retraction against patched boundaries). */
   Size MaxPatchTarget;
 
+  /* Constants (index < 256) that hold code positions: rewritten by
+   * MLuaRelaxCode when the code they point into shrinks. */
+  U8 PosK[32];
+
   /* Grow capacities of the proto's Code/Constants/LineMap buffers. These
    * exist only while compiling - the finished proto keeps just its sizes
    * (undump allocates exact-size buffers and never grows them). */
   MLuaIdx CodeCap;
   MLuaIdx ConstantsCap;
 #if MLUA_ENABLE_LINEINFO
-  MLuaIdx LineMapCap;
+  Size LineMapCap;
+  Size MapPC;   /* PC of the last line-map entry (delta base) */
+  Size MapLine; /* line of the last line-map entry (delta base) */
 #endif
 
   /* Stack tracking */
@@ -319,6 +405,15 @@ struct MLuaFuncState {
    * the current position, the expression just parsed ends in a call and
    * may produce any number of values. */
   Size LastCallEnd;
+
+  /* Sealed-library calls: the code position right after a load of a bound
+   * library function (and the intrinsic family it may lower to, 0xFF =
+   * none); then the end of a CALL eligible to become that OP_INTRINSIC
+   * when its result is pinned to one value. */
+  Size BuiltinEnd;
+  U8 BuiltinIntr;
+  U8 IntrId;
+  Size IntrCallEnd;
 
   /* Start positions of the last two emitted instructions ((Size)-1 when
    * fewer than two have been emitted). Instruction fusion inspects these
@@ -427,6 +522,18 @@ const char *MLuaOpName(MLuaOpCode op);
  * Call this before emitting bytecode to record line info.
  */
 void MLuaEmitLine(MLuaFuncState *fs, Size line);
+
+/*
+ * Rewrite a finished function's code into its short forms (see
+ * MLUA_SOP_*), fixing every jump offset, code-position constant and
+ * line-map entry. Runs once per function after the last peephole; a
+ * no-op when nothing shrinks or the scratch allocation fails.
+ */
+void MLuaRelaxCode(MLuaFuncState *fs);
+
+/* Mark constant k as holding a code position: absolute (numeric/generic
+ * for targets) or the operand of a long jump (LOADK k; JMP_S/LOOP_S). */
+void MLuaMarkPosConstant(MLuaFuncState *fs, int k);
 
 /*
  * Get the source line number for a given PC offset using the LineMap.

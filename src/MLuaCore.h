@@ -8,6 +8,27 @@
 
 #include "MLuaConfig.h"
 
+/*
+ * Error messages: every message the core raises is written
+ * MLUA_E(code, "text") (the table is MLuaErrors.h). With MLUA_ERROR_CODES
+ * the image carries "\x1B" "E<code>" instead of the text; MLuaErrorText
+ * turns that back into text through the embedder's MLuaSetErrorText hook,
+ * or into "E<code>" without one.
+ */
+/* Keep a helper out of its caller: RunVM's dispatch loop is sensitive to
+ * code pulled into it (register pressure across every handler) */
+#if defined(__GNUC__) || defined(__clang__)
+#define MLUA_NOINLINE __attribute__((noinline))
+#else
+#define MLUA_NOINLINE
+#endif
+
+#if MLUA_ERROR_CODES
+#define MLUA_E(code, text) ("\x1B" "E" #code)
+#else
+#define MLUA_E(code, text) (text)
+#endif
+
 /* ========================================================================== */
 /* Compile-time assertions (C11 _Static_assert, C99 negative-array fallback)  */
 /* ========================================================================== */

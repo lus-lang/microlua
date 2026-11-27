@@ -301,4 +301,141 @@ test.describe("break inside conditionals", function()
     end)
 end)
 
+-- Bytecode v8 relaxes finished functions into 1-byte short forms, which
+-- moves code: every jump, loop target and long-jump offset is rewritten.
+-- These bodies exceed 127 bytes, so the compiler's long-jump mode (offsets
+-- carried in constants) is in play too.
+test.describe("short-form relaxation", function()
+    local function body(n, stmt)
+        local parts = {}
+        for i = 1, n do parts[i] = stmt end
+        return table.concat(parts, " ")
+    end
+
+    test.it("runs long numeric, generic and while loop bodies", function()
+        local src = "local a, b = 0, 1 " ..
+            "for i = 1, 3 do " .. body(70, "a = a + b") .. " end " ..
+            "for _, v in ipairs({1, 2}) do " .. body(70, "a = a + v") .. " end " ..
+            "local n = 0 while n < 2 do n = n + 1 " .. body(70, "a = a - b") .. " end " ..
+            "repeat " .. body(70, "a = a + 1") .. " until a > 0 " ..
+            "return a"
+        local f = load(src)
+        -- 210 + 210 - 140 + 70
+        test.expect(f()).toBe(350)
+    end)
+
+    test.it("keeps integer constants apart from code positions", function()
+        -- Loop targets are stored as integer constants; a user literal
+        -- with the same value must not be shared with them (relaxation
+        -- rewrites the targets).
+        local lits = {}
+        for v = 128, 900 do lits[#lits + 1] = tostring(v) end
+        local src = "local s = 0 for i = 1, 2 do " .. body(60, "s = s + i") ..
+            " end local t = {" .. table.concat(lits, ",") .. "} return s, t"
+        local s, t = load(src)()
+        test.expect(s).toBe(180)
+        local ok = true
+        for i = 1, #t do
+            if t[i] ~= 127 + i then ok = false end
+        end
+        test.expect(#t).toBe(773)
+        test.expect(ok).toBe(true)
+    end)
+end)
+
+-- Constant indices past 255 do not fit an operand byte: they load through
+-- LOADINT hi; LOADKX lo, and the fused *_K ops fall back to unfused
+-- sequences. (They used to be truncated to 8 bits -- wrong values.)
+test.describe("functions with more than 256 constants", function()
+    local function filler(n)
+        local parts = {}
+        for i = 1, n do parts[i] = "'pad" .. i .. "'" end
+        return "local _ = {" .. table.concat(parts, ",") .. "} "
+    end
+
+    test.it("loads far integer, float and string literals", function()
+        local f = load(filler(300) ..
+            "return 100000, 2.5, 'far-string', -77777")
+        local a, b, c, d = f()
+        test.expect(a).toBe(100000)
+        test.expect(b).toBe(5 / 2)
+        test.expect(c).toBe("far-string")
+        test.expect(d).toBe(-77777)
+    end)
+
+    test.it("reads and writes far field names and globals", function()
+        local f = load(filler(300) ..
+            "local t = {farkey = 1} t.farkey = t.farkey + 41 " ..
+            "farglobal_x = t.farkey farglobal_y, farglobal_z = 1, 2 " ..
+            "local obj = {base = 5} function obj:farmethod(n) return self.base + n end " ..
+            "function farglobal_fn() return 9 end " ..
+            "return t.farkey, farglobal_x, farglobal_y + farglobal_z, " ..
+            "obj:farmethod(3), farglobal_fn()")
+        local ok, a, b, c, d, e = pcall(f)
+        test.expect(ok).toBe(true)
+        test.expect(a).toBe(42)
+        test.expect(b).toBe(42)
+        test.expect(c).toBe(3)
+        test.expect(d).toBe(8)
+        test.expect(e).toBe(9)
+        farglobal_x, farglobal_y, farglobal_z, farglobal_fn = nil, nil, nil, nil
+    end)
+
+    test.it("compiles and dumps far constants", function()
+        local f = load(filler(400) .. "local t = {} t.k400 = 'v' return t.k400")
+        test.expect(f()).toBe("v")
+        local g = load(string.dump(f))
+        test.expect(g()).toBe("v")
+    end)
+end)
+
+-- `f()` as a statement and `local x = f()` compile to CALL0 / CALL1: the
+-- callee's frame records the count and its return normalizes to it.
+test.describe("fixed-result calls", function()
+    local function none() end
+    local function three() return 1, 2, 3 end
+    local function tail3() return three() end
+
+    test.it("truncates and pads Lua results", function()
+        local a = three()
+        local b = none()
+        local c = tail3()
+        local d, e = three()
+        test.expect(a).toBe(1)
+        test.expect(b).toBe(nil)
+        test.expect(c).toBe(1)
+        test.expect(d).toBe(1)
+        test.expect(e).toBe(2)
+        three() none() tail3()
+        local after = 42
+        test.expect(after).toBe(42)
+    end)
+
+    test.it("truncates C results", function()
+        local s = string.find("hello", "l")
+        test.expect(s).toBe(3)
+        string.find("hello", "l")
+        local n = select("#", string.find("hello", "l"))
+        test.expect(n).toBe(2)
+    end)
+
+    test.it("keeps unfused calls whose ADJUST is a jump target", function()
+        local flag = false
+        local x = flag and 5 or three()
+        test.expect(x).toBe(1)
+        local y = (three())
+        test.expect(y).toBe(1)
+    end)
+
+    test.it("survives errors raised inside the callee", function()
+        local ok, err = pcall(function()
+            local v = error("boom")
+            return v
+        end)
+        test.expect(ok).toBe(false)
+        local after = three()
+        test.expect(after).toBe(1)
+    end)
+end)
+
 assert(test.run())

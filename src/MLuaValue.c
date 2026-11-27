@@ -115,7 +115,7 @@ MLuaValue MLuaMakeIntSafe(MLuaState *L, I32 value) {
     if (!gch) {
       /* Nil sentinel + ErrorMsg so the VM raises instead of computing with
        * a silently wrong value. */
-      L->ErrorMsg = "out of memory";
+      L->ErrorMsg = MLUA_E(4, "out of memory");
       return MLUA_NIL;
     }
     MLUA_INTBOX(gch)->Value = value;
@@ -287,7 +287,7 @@ MLuaValue MLuaMakeNumber(MLuaState *L, double n) {
     MLuaGCHeader *gch = MLuaAllocObjectNC(L, OBJTYPE_NUMBER, sizeof(MLUA_FLOAT));
     MLuaNumber *num;
     if (!gch) {
-      L->ErrorMsg = "out of memory";
+      L->ErrorMsg = MLUA_E(4, "out of memory");
       return MLUA_NIL;
     }
     num = MLUA_NUMBER(gch);
@@ -319,7 +319,7 @@ MLuaValue MLuaMakeFloat(MLuaState *L, double n) {
   MLuaGCHeader *gch = MLuaAllocObjectNC(L, OBJTYPE_NUMBER, sizeof(MLUA_FLOAT));
   MLuaNumber *num;
   if (!gch) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
   num = MLUA_NUMBER(gch);

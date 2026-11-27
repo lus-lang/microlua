@@ -17,16 +17,21 @@
 
 /*
  * Upvalue structure - represents a closed-over variable.
- * When open: points to a stack slot.
- * When closed: holds the value directly.
+ * When open (header flag GCFLAG_UVOPEN): Location points to a stack slot
+ * and Next links the owning context's open list, sorted by slot address.
+ * When closed: Location points to Closed, which holds the value. The two
+ * states never need Next and Closed at once, so they share storage.
  */
 typedef struct MLuaUpvalue MLuaUpvalue;
 struct MLuaUpvalue {
   MLuaGCHeader Header; /* GC header (type = OBJTYPE_UPVALUE) */
-  MLuaValue *Location; /* Pointer to value (stack or &Closed) */
-  MLuaValue Closed;    /* Storage when closed */
-  MLuaUpvalue *Next;   /* Linked list of open upvalues */
+  MLuaValue *Location; /* Pointer to value (stack slot or &Closed) */
+  union {
+    MLuaUpvalue *Next; /* Open: next open upvalue */
+    MLuaValue Closed;  /* Closed: the value itself */
+  } U;
 };
+
 
 /* Get upvalue from GC header */
 #define MLUA_UPVALUE(gch) ((MLuaUpvalue *)(gch))
@@ -37,14 +42,14 @@ struct MLuaUpvalue {
 
 /*
  * Lua closure - a function prototype with captured upvalues.
- * The upvalue array follows the struct in memory.
+ * The upvalue array follows the struct in memory; its length is the
+ * prototype's UpvaluesSize (not duplicated here).
  */
 typedef struct MLuaClosure MLuaClosure;
 struct MLuaClosure {
   MLuaGCHeader Header; /* GC header (type = OBJTYPE_FUNCTION) */
   MLuaProto *Proto;    /* Function prototype */
-  U8 NumUpvalues;      /* Number of upvalues */
-  /* MLuaUpvalue* Upvalues[NumUpvalues] follows in memory */
+  /* MLuaUpvalue* Upvalues[Proto->UpvaluesSize] follows in memory */
 };
 
 /* Get closure from GC header */
@@ -58,24 +63,9 @@ struct MLuaClosure {
 /* C Function                                                                 */
 /* ========================================================================== */
 
-/* C function signature: takes state, returns number of results */
+/* C function signature: takes state, returns number of results. C functions
+ * are always light (registered by index, no upvalues). */
 typedef int (*MLuaCFunction)(MLuaState *L);
-
-/*
- * C closure - a C function with optional upvalues stored as MLuaValues.
- */
-typedef struct MLuaCClosure MLuaCClosure;
-struct MLuaCClosure {
-  MLuaGCHeader Header; /* GC header (type = OBJTYPE_FUNCTION) */
-  MLuaCFunction Func;  /* C function pointer */
-  U8 NumUpvalues;      /* Number of upvalues */
-  U8 IsCClosure;       /* Flag: 1 = C closure, 0 = Lua closure */
-  /* MLuaValue Upvalues[NumUpvalues] follows in memory */
-};
-
-#define MLUA_CCLOSURE(gch) ((MLuaCClosure *)(gch))
-#define MLUA_CCLOSURE_UPVALS(cc)                                               \
-  ((MLuaValue *)((U8 *)(cc) + sizeof(MLuaCClosure)))
 
 /* (Call frames are MLuaFrame in MLuaAlloc.h — the VM is frame-iterative.) */
 
@@ -84,15 +74,12 @@ struct MLuaCClosure {
 /* ========================================================================== */
 
 /*
- * Create a new Lua closure from a prototype.
+ * Create a new Lua closure from a prototype with proto->UpvaluesSize NULL
+ * upvalue slots. numUpvalues is validated (at most 255) for API
+ * compatibility; the prototype decides the slot count.
  */
 MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto,
                             Size numUpvalues);
-
-/*
- * Create a new C closure.
- */
-MLuaCClosure *MLuaCClosureNew(MLuaState *L, MLuaCFunction func, U8 numUpvalues);
 
 /*
  * Create a new open upvalue pointing to a stack slot.

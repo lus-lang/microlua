@@ -8,6 +8,7 @@
 #if MLUA_ENABLE_COROLIB
 #include "../MLuaCore.h"
 #include "../MLuaFunc.h"
+#include "../MLuaInternal.h"
 #include "../MLuaString.h"
 #include "../MLuaThread.h"
 #include "../MLuaVM.h"
@@ -18,10 +19,15 @@
 
 static int CoroCreate(MLuaState *L) {
   MLuaValue func = MLuaGetArg(L, 0);
-  MLuaValue thread = MLuaThreadNew(L, func);
+  MLuaValue thread;
 
+  if (!IsFunction(func) && !IsLightFunc(func)) {
+    L->ErrorMsg = MLUA_E(150, "bad argument #1 to 'create' (function expected)");
+    return -1;
+  }
+  thread = MLuaThreadNew(L, func);
   if (IsNil(thread)) {
-    L->ErrorMsg = "bad argument #1 to 'create' (function expected)";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return -1;
   }
 
@@ -61,7 +67,7 @@ static int CoroResume(MLuaState *L) {
   /* Error: false + message */
   L->EvalStack[entry] = MLUA_FALSE;
   if (L->ErrorMsg) {
-    MLuaPush(L, MLuaStringNew(L, L->ErrorMsg, StrLen(L->ErrorMsg)));
+    MLuaPush(L, MLuaErrorString(L, L->ErrorMsg));
   } else {
     MLuaPush(L, MLuaStringNew(L, "error", 5));
   }
@@ -156,22 +162,11 @@ static int CoroClose(MLuaState *L) {
   th = MLUA_THREAD(gch);
 
   if (th->Status == THREAD_RUNNING || th->Status == THREAD_NORMAL) {
-    L->ErrorMsg = "cannot close a running coroutine";
+    L->ErrorMsg = MLUA_E(151, "cannot close a running coroutine");
     return -1;
   }
 
-  /* Close any upvalues still open into the thread's locals */
-  while (th->Ctx.OpenUpvalues) {
-    MLuaUpvalue *uv = th->Ctx.OpenUpvalues;
-    th->Ctx.OpenUpvalues = uv->Next;
-    MLuaUpvalueClose(uv);
-  }
-
-  /* Drop all suspended state */
-  th->Ctx.EvalTop = 0;
-  th->Ctx.FrameTop = 0;
-  th->Ctx.ArgsTop = 0;
-  th->Ctx.LocalsTop = 0;
+  MLuaThreadReleaseContext(th);
 
   if (th->Status == THREAD_DEAD && !IsNil(th->ErrorValue)) {
     /* Died with an error: report it (Lua 5.4 semantics) */

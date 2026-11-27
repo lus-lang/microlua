@@ -13,17 +13,18 @@
 #define MLUA_PTR_SIZE 4  /* tagging representation (32-bit value word) */
 #define MLUA_ALIGNMENT 8 /* allocator-enforced; frees low 3 bits for tags */
 
-/* The eZ80 has no alignment requirements, so pack the GC header (3-byte
- * Forward + U32 + U8 = 8 bytes instead of 16): every heap object shrinks by
- * 8 bytes and float/int boxes drop from 24 to 16. Object addresses stay
- * 8-aligned via MLUA_ALIGNMENT; only the payload offset changes. */
+/* The eZ80 has no alignment requirements: byte-align the (8-byte) GC
+ * header so no padding is ever inserted after it. Object addresses stay
+ * 8-aligned via MLUA_ALIGNMENT; only the payload offset is affected. */
 #define MLUA_GC_HEADER_ALIGN 1
 
 /* Native double is binary32; narrow canonical binary64 bytecode on load. */
 #define MLUA_FLOAT float
 #define MLUA_FLOAT_BITS 32
 
-/* Arenas sized for a Lua heap of a few tens of KB inside ~60 KB of RAM. */
+/* Stack maxima (main thread) and initial coroutine capacities, sized for a
+ * Lua heap of a few tens of KB inside ~60 KB of RAM. Every stack is a heap
+ * buffer that grows on demand up to these maxima. */
 #define MLUA_DEFAULT_STACK_SIZE 128
 #define MLUA_DEFAULT_ARGS_SIZE 32
 #define MLUA_DEFAULT_FRAMES_SIZE 48
@@ -44,8 +45,9 @@
  * traces truncate rather than reserving 2 KB of scarce BSS. */
 #define MLUA_STACKTRACE_BUF_SIZE 512
 
-/* Halve the per-function line-map RAM: calculator sources are short, and
- * functions whose bytecode outgrows 64 KB could not fit RAM here anyway. */
+/* Bound source lines and PCs to 16 bits: calculator sources are short, and
+ * functions exceeding 64 KB of code cannot fit RAM. In-memory line-map
+ * pairs use varints; LineDefined still uses this type directly. */
 #define MLUA_LINE_T U16
 
 /* MLUA_IDX_T deliberately stays at the default (Size) here. U16 would take
@@ -84,6 +86,8 @@
  * anyway so the win is only MLuaArith's dispatch overhead. Revisit with
  * CEmu bench_int timings if headroom ever frees up. */
 #define MLUA_VM_INT_DIVMOD_FASTPATH 0
+/* no hardware divider: % by a power of two masks instead (MLuaI32Mod) */
+#define MLUA_INT_MOD_POW2 1
 
 /* Locals-fusion EMISSION off: ~640 B of parser code for fused output
  * that on-calc-typed sources rarely amortize. The GETLOCAL2/ADD_SET

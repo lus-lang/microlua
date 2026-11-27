@@ -5,22 +5,16 @@
 
 #include "MLuaTable.h"
 #include "MLuaGC.h"
+#include "MLuaInternal.h"
 #include "MLuaString.h"
 
 /* ========================================================================== */
 /* Hash Utilities                                                             */
 /* ========================================================================== */
 
-/* Hash-part capacities are powers of two by construction (inline cap 1,
- * initial 4, growth doubles from the live count), so every probe uses
- * `hash & (cap - 1)` - the eZ80 has no divider, and even hosted CPUs pay
- * 20+ cycles for the integer modulo this replaces. */
-MLUA_STATIC_ASSERT((MLUA_TABLE_INITIAL_HASH_SIZE &
-                    (MLUA_TABLE_INITIAL_HASH_SIZE - 1)) == 0,
-                   "hash capacity must stay a power of two");
-MLUA_STATIC_ASSERT((MLUA_TABLE_INLINE_HASH_CAP &
-                    (MLUA_TABLE_INLINE_HASH_CAP - 1)) == 0,
-                   "inline hash capacity must stay a power of two");
+/* Hash-part capacities are powers of two by construction (stored as a
+ * log2), so every probe uses `hash & (cap - 1)` - the eZ80 has no divider,
+ * and even hosted CPUs pay 20+ cycles for the integer modulo this replaces. */
 
 /* Word mixing for integer/pointer keys: Knuth multiplicative by default,
  * a multiply-free xor-shift under MLUA_HASH_SHIFT_XOR (see MLuaConfig.h). */
@@ -32,42 +26,39 @@ static U32 HashWord(U32 w) {
   return w;
 }
 #else
+/* Multiplicative hashing is a bijection on the low bits the probe mask
+ * keeps, so dense integer ranges never collide. */
 static U32 HashWord(U32 w) { return w * 2654435761U; }
 #endif
 
+/* Fold a value word to 32 bits for hashing */
+#if MLUA_PTR_SIZE == 8
+#define FoldWord(v) ((U32)(v) ^ (U32)((v) >> 32))
+#else
+#define FoldWord(v) ((U32)(v))
+#endif
+
 static U32 HashValue(MLuaValue key) {
-  if (IsInt(key)) {
-    /* Simple integer hash (by value, so a boxed int hashes like its I32) */
-    I32 i = MLuaGetIntVal(key);
-    return HashWord((U32)i);
-  }
-
-  if (IsShortStr(key)) {
-    /* Hash the short string bytes */
-    char buf[MLUA_SHORTSTR_MAX];
-    Size len = MLuaShortStrLen(key);
-    const char *s = MLuaStringData(key);
-    Size i;
-    for (i = 0; i < len; i++) {
-      buf[i] = s[i];
-    }
-    return MLuaStringHash(buf, len);
-  }
-
-  if (IsString(key)) {
-    /* Use precomputed hash from string header */
-    MLuaGCHeader *gch = (MLuaGCHeader *)GetPtr(key);
-    MLuaStringHeader *sh = MLUA_STRHEADER(gch);
-    return sh->Hash;
-  }
-
   if (IsPtr(key)) {
-    /* Hash pointer value */
-    return HashWord((U32)key);
+    MLuaGCHeader *gch = (MLuaGCHeader *)GetPtr(key);
+    U8 type = MLUA_OBJTYPE(gch);
+    if (type == OBJTYPE_STRING) {
+      return MLUA_STRHEADER(gch)->Hash; /* precomputed at interning */
+    }
+#if MLUA_PTR_SIZE != 8
+    if (type == OBJTYPE_INT) {
+      /* by value: KeyEqual matches distinct boxes of one integer */
+      return HashWord((U32)MLUA_INTBOX(gch)->Value);
+    }
+#endif
+    /* Identity-hashed object: drop the alignment bits that are zero in
+     * every address, or only one slot in MLUA_ALIGNMENT would be used. */
+    return HashWord((U32)((UPtr)gch >> 3));
   }
-
-  /* For other types, use raw value */
-  return (U32)(key & 0xFFFFFFFF);
+  /* Immediates (inline ints, short strings, booleans, NaN-boxed floats)
+   * are canonical, so their bits are their identity. Short strings never
+   * exist as heap strings, so they need no content hash. */
+  return HashWord(FoldWord(key) >> TAG_BITS); /* tag bits are constant */
 }
 
 /* ========================================================================== */
@@ -76,95 +67,98 @@ static U32 HashValue(MLuaValue key) {
 
 MLuaValue MLuaTableNew(MLuaState *L) { return MLuaTableNewSized(L, 0, 0); }
 
+/* Entries a hash part of 2^log slots holds before it must grow. Linear
+ * probing over at most 8 slots stays cheap even when full (every probe loop
+ * is bounded by the capacity), so small parts fill completely - a two-field
+ * record costs two nodes, not four. Larger parts keep a 75% load factor. */
+static Size NodeFits(U32 log) {
+  Size cap = (Size)1 << log;
+  return cap <= 8 ? cap : cap - (cap >> 2);
+}
+
+/* Smallest log2 capacity that holds `entries` entries; FALSE if too big */
+static Bool NodeLogFor(Size entries, U32 *out) {
+  U32 log = 0;
+  while (NodeFits(log) < entries) {
+    if (++log > MLUA_TABLE_MAX_NODE_LOG) {
+      return FALSE;
+    }
+  }
+  *out = log;
+  return TRUE;
+}
+
+/* Allocate and install an empty hash part of 2^log slots. The table's
+ * previous part, if any, must already have been read out by the caller. */
+static MLuaTableNode *HashAlloc(MLuaState *L, MLuaTableHeader *th, U32 log) {
+  Size cap = (Size)1 << log;
+  Size i;
+  MLuaTableNode *nodes =
+      (MLuaTableNode *)MLuaAllocNC(L, cap * sizeof(MLuaTableNode));
+  if (!nodes) {
+    return NULL;
+  }
+  for (i = 0; i < cap; i++) {
+    nodes[i].Key = MLUA_NIL;
+    nodes[i].Value = MLUA_NIL;
+  }
+  MLuaTableSetNodes(th, nodes, log);
+  return nodes;
+}
+
+/* Allocate a generic array buffer for at least `slots` values, copying the
+ * first `keep` from `old` and nil-filling the rest of the buffer's REAL
+ * capacity (alignment can round it up by a slot on 32-bit targets: the GC
+ * scans whatever the span says, so every slot must be initialized). */
+static MLuaValue *ArrayAlloc(MLuaState *L, Size slots, const MLuaValue *old,
+                             Size keep) {
+  Size bytes, cap, i;
+  MLuaValue *array;
+  if (!MLuaSizeMul(slots, sizeof(MLuaValue), &bytes)) {
+    return NULL;
+  }
+  array = (MLuaValue *)MLuaAllocNC(L, bytes);
+  if (!array) {
+    return NULL;
+  }
+  MLUA_GCSETFLAG(MLUA_OBJHEADER(array), GCFLAG_FRESH);
+  cap = MLuaTableBufferBytes(array) / sizeof(MLuaValue);
+  for (i = 0; i < keep; i++) {
+    array[i] = old[i];
+  }
+  for (; i < cap; i++) {
+    array[i] = MLUA_NIL;
+  }
+  return array;
+}
+
 MLuaValue MLuaTableNewSized(MLuaState *L, Size arrayHint, Size hashHint) {
   MLuaGCHeader *gch;
   MLuaTableHeader *th;
-  Size i;
 
-  /* Allocate table object */
-  gch = MLuaAllocObject(L, OBJTYPE_TABLE, sizeof(MLuaTableHeader));
+  gch = MLuaAllocObjectNC(L, OBJTYPE_TABLE, sizeof(MLuaTableHeader));
   if (!gch) {
+    L->ErrorMsg = MLUA_E(4, "out of memory"); /* nil + ErrorMsg: callers raise */
     return MLUA_NIL;
   }
-
   th = MLUA_TABLEHEADER(gch);
-  th->ArraySize = 0;
-  th->ArrayLen = 0;
-  th->NodeCapacity = 0;
   th->Forward = MLUA_NIL;
+  th->Array = NULL;
+  th->Nodes = NULL;
+  th->ArrayLen = 0;
   th->NodeState = 0;
-  for (i = 0; i < MLUA_TABLE_INLINE_ARRAY_CAP; i++) {
-    th->InlineArray[i] = MLUA_NIL;
-  }
-  for (i = 0; i < MLUA_TABLE_INLINE_HASH_CAP; i++) {
-    th->InlineNodes[i].Key = MLUA_NIL;
-    th->InlineNodes[i].Value = MLUA_NIL;
-  }
 
-  /* Pre-allocate array part if hint given */
-  if (arrayHint > 0) {
-    if (arrayHint <= MLUA_TABLE_INLINE_ARRAY_CAP) {
-      MLuaTableSetArrayInline(th, TRUE);
-      th->ArraySize = (U32)MLUA_TABLE_INLINE_ARRAY_CAP;
-      for (i = 0; i < MLUA_TABLE_INLINE_ARRAY_CAP; i++) {
-        th->InlineArray[i] = MLUA_NIL;
-      }
-    } else {
-      Size arrayBytes;
-      if (arrayHint > (Size)0xFFFFFFFFU) {
-        return MakePtr(gch);
-      }
-      if (!MLuaSizeMul(arrayHint, sizeof(MLuaValue), &arrayBytes)) {
-        return MakePtr(gch);
-      }
-      MLuaValue *array = (MLuaValue *)MLuaAllocNC(L, arrayBytes);
-      if (array) {
-        MLuaTableSetArrayData(th, array);
-        th->ArraySize = (U32)arrayHint;
-        for (i = 0; i < arrayHint; i++) {
-          array[i] = MLUA_NIL;
-        }
-      }
-    }
+  /* Hints are best-effort: a failed pre-allocation leaves a valid table
+   * that grows on demand. */
+  if (arrayHint > 0 && arrayHint <= MLUA_GC_MAX_SPAN / sizeof(MLuaValue)) {
+    th->Array = ArrayAlloc(L, arrayHint, NULL, 0);
   }
-
-  /* Pre-allocate hash part if hint given. The capacity must be a power of
-   * two (probes mask with cap-1), so round any external hint up. */
   if (hashHint > 0) {
-    if (hashHint > MLUA_TABLE_INLINE_HASH_CAP) {
-      Size pow2 = MLUA_TABLE_INITIAL_HASH_SIZE;
-      while (pow2 < hashHint && pow2 <= ((Size)MLUA_TABLE_NODE_COUNT_MASK / 2)) {
-        pow2 *= 2;
-      }
-      hashHint = pow2;
-    }
-    if (hashHint <= MLUA_TABLE_INLINE_HASH_CAP) {
-      MLuaTableSetHashInline(th, TRUE);
-      th->NodeCapacity = (U32)MLUA_TABLE_INLINE_HASH_CAP;
-      for (i = 0; i < MLUA_TABLE_INLINE_HASH_CAP; i++) {
-        th->InlineNodes[i].Key = MLUA_NIL;
-        th->InlineNodes[i].Value = MLUA_NIL;
-      }
-    } else {
-      Size hashBytes;
-      if (hashHint > (Size)0xFFFFFFFFU) {
-        return MakePtr(gch);
-      }
-      if (!MLuaSizeMul(hashHint, sizeof(MLuaTableNode), &hashBytes)) {
-        return MakePtr(gch);
-      }
-      MLuaTableNode *nodes = (MLuaTableNode *)MLuaAllocNC(L, hashBytes);
-      if (nodes) {
-        MLuaTableSetNodeData(th, nodes);
-        th->NodeCapacity = (U32)hashHint;
-        for (i = 0; i < hashHint; i++) {
-          nodes[i].Key = MLUA_NIL;
-          nodes[i].Value = MLUA_NIL;
-        }
-      }
+    U32 log;
+    if (NodeLogFor(hashHint, &log)) {
+      (void)HashAlloc(L, th, log);
     }
   }
-
   return MakePtr(gch);
 }
 
@@ -192,39 +186,32 @@ static Bool IsPositiveInt(MLuaValue key, Size *index) {
   return FALSE;
 }
 
+/* Grow the generic array part to at least newSize slots. A buffer at the
+ * constrained heap's tail extends in place; otherwise the live prefix is
+ * copied (slots at or beyond ArrayLen are nil by invariant). */
 static Bool ArrayGrow(MLuaState *L, MLuaTableHeader *th, Size newSize) {
-  Size oldSize = th->ArraySize;
-  MLuaValue *oldArray = MLuaTableArrayData(th);
-  Size newBytes;
-  MLuaValue *newArray;
-  Size i;
+  MLuaValue *array = th->Array;
+  Size oldCap = MLuaTableArrayCap(th);
+  Size bytes;
 
-  if (newSize > (Size)0xFFFFFFFFU) {
+  if (newSize > MLUA_GC_MAX_SPAN / sizeof(MLuaValue)) {
+    L->ErrorMsg = MLUA_E(42, "table overflow");
     return FALSE;
   }
-  if (!MLuaSizeMul(newSize, sizeof(MLuaValue), &newBytes)) {
+  bytes = newSize * sizeof(MLuaValue);
+  if (array && MLuaAllocGrowTail(L, array, bytes)) {
+    Size cap = MLuaTableArrayCap(th), i;
+    for (i = oldCap; i < cap; i++) {
+      array[i] = MLUA_NIL;
+    }
+    return TRUE;
+  }
+  array = ArrayAlloc(L, newSize, array, th->ArrayLen);
+  if (!array) {
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return FALSE;
   }
-
-  newArray = (MLuaValue *)MLuaAllocNC(L, newBytes);
-  if (!newArray) {
-    return FALSE;
-  }
-
-  /* Copy existing elements */
-  for (i = 0; i < oldSize; i++) {
-    newArray[i] = oldArray[i];
-  }
-
-  /* Initialize new elements to nil */
-  for (i = oldSize; i < newSize; i++) {
-    newArray[i] = MLUA_NIL;
-  }
-
-  MLuaTableSetArrayData(th, newArray);
-  th->ArraySize = (U32)newSize;
-  MLuaTableSetArrayInline(th, FALSE);
-
+  th->Array = array;
   return TRUE;
 }
 
@@ -252,6 +239,12 @@ static Size TypedLen(MLuaTableHeader *th) {
   return (Size)TypedArray(th)->Len;
 }
 
+/* Element capacity of the typed buffer, from its span */
+static Size TypedCap(MLuaTableHeader *th) {
+  return (MLuaTableBufferBytes(th->Array) - sizeof(MLuaTableNumArray)) /
+         sizeof(MLUA_FLOAT);
+}
+
 /* Heap float box (never an int): the only value a NUM array stores as-is */
 static Bool IsHeapNumber(MLuaValue v) {
   return IsPtr(v) &&
@@ -277,21 +270,24 @@ static Bool TypedArrayGrow(MLuaState *L, MLuaTableHeader *th, Size newSize) {
   Size dataBytes;
   Size totalBytes;
 
-  if (newSize > (Size)0xFFFFFFFFU ||
+  if (newSize > MLUA_GC_MAX_SPAN / sizeof(MLUA_FLOAT) ||
       !MLuaSizeMul(newSize, sizeof(MLUA_FLOAT), &dataBytes) ||
       !MLuaSizeAdd(sizeof(MLuaTableNumArray), dataBytes, &totalBytes)) {
     return FALSE;
+  }
+  if (MLuaAllocGrowTail(L, oldBuf, totalBytes)) {
+    return TRUE;
   }
   newBuf = (MLuaTableNumArray *)MLuaAllocNC(L, totalBytes);
   if (!newBuf) {
     return FALSE;
   }
+  MLUA_GCSETFLAG(MLUA_OBJHEADER(newBuf), GCFLAG_FRESH);
   newBuf->Len = oldBuf->Len;
   for (i = 0; i < (Size)oldBuf->Len; i++) {
     newBuf->Data[i] = oldBuf->Data[i];
   }
-  MLuaTableSetArrayData(th, (MLuaValue *)newBuf);
-  th->ArraySize = (U32)newSize;
+  th->Array = (MLuaValue *)newBuf;
   return TRUE;
 }
 
@@ -300,18 +296,16 @@ static Bool TypedArrayGrow(MLuaState *L, MLuaTableHeader *th, Size newSize) {
 static Bool TypedArrayDemote(MLuaState *L, MLuaTableHeader *th) {
   MLuaTableNumArray *buf = TypedArray(th);
   Size len = (Size)buf->Len;
-  Size cap = th->ArraySize;
-  Size bytes;
+  Size cap = TypedCap(th);
   MLuaValue *newArray;
   Size i;
 
   if (cap < len) {
     cap = len; /* defensive; capacity always covers the length */
   }
-  if (!MLuaSizeMul(cap, sizeof(MLuaValue), &bytes)) {
-    return FALSE;
-  }
-  newArray = (MLuaValue *)MLuaAllocNC(L, bytes);
+  /* Nil-filled to the buffer's real capacity; the boxing loop overwrites
+   * the live prefix. */
+  newArray = ArrayAlloc(L, cap, NULL, 0);
   if (!newArray) {
     return FALSE;
   }
@@ -323,11 +317,7 @@ static Bool TypedArrayDemote(MLuaState *L, MLuaTableHeader *th) {
       return FALSE; /* abandoned newArray is unreachable garbage */
     }
   }
-  for (i = len; i < cap; i++) {
-    newArray[i] = MLUA_NIL;
-  }
-  MLuaTableSetArrayData(th, newArray);
-  th->ArraySize = (U32)cap;
+  th->Array = newArray;
   th->ArrayLen = (U32)len;
   MLuaTableSetArrayKind(th, MLUA_TABLE_ARRAY_LOCKED);
   return TRUE;
@@ -367,7 +357,7 @@ static Bool TypedArraySet(MLuaState *L, MLuaTableHeader *th, Size index,
     if (IsNil(value)) {
       return TRUE; /* no-op delete of an absent element */
     }
-    L->ErrorMsg = "attempt to create a hole in a table array";
+    L->ErrorMsg = MLUA_E(43, "attempt to create a hole in a table array");
     return FALSE;
   }
 
@@ -396,9 +386,9 @@ static Bool TypedArraySet(MLuaState *L, MLuaTableHeader *th, Size index,
   if (index == len + 1) {
     /* Append; grow with the generic policy (x2 below 1024, then x1.5 -
      * see ArraySet for why flat growth is quadratic) */
-    if (index > th->ArraySize) {
-      Size newSize = th->ArraySize ? th->ArraySize
-                                   : (Size)MLUA_TABLE_INITIAL_ARRAY_SIZE;
+    if (index > TypedCap(th)) {
+      Size newSize = TypedCap(th) ? TypedCap(th)
+                                  : (Size)MLUA_TABLE_INITIAL_ARRAY_SIZE;
       while (newSize < index) {
         newSize = (newSize >= 1024) ? newSize + (newSize >> 1) : newSize * 2;
       }
@@ -434,12 +424,11 @@ static Bool TypedArrayPromote(MLuaState *L, MLuaTableHeader *th,
   if (!buf) {
     return FALSE;
   }
+  MLUA_GCSETFLAG(MLUA_OBJHEADER(buf), GCFLAG_FRESH);
   buf->Len = 1;
   buf->Data[0] = HeapNumberValue(value);
-  MLuaTableSetArrayData(th, (MLuaValue *)buf);
-  th->ArraySize = (U32)MLUA_TABLE_INITIAL_ARRAY_SIZE;
+  th->Array = (MLuaValue *)buf;
   th->ArrayLen = 0; /* stays 0 for NUM: generic fast paths must miss */
-  MLuaTableSetArrayInline(th, FALSE);
   MLuaTableSetArrayKind(th, MLUA_TABLE_ARRAY_NUM);
   return TRUE;
 }
@@ -483,59 +472,43 @@ static MLuaValue ArrayGet(MLuaTableHeader *th, Size index) {
 
 static Bool ArraySet(MLuaState *L, MLuaTableHeader *th, Size index,
                      MLuaValue value) {
+  Size cap;
+
   /* Check for holes - can only set if index == len + 1 or index <= len */
   if (index > th->ArrayLen + 1) {
     /* This would create a hole - not allowed */
     return FALSE;
   }
 
-  /* Grow array if needed */
-  if (index > th->ArraySize) {
-    Size newSize = th->ArraySize;
-    if (newSize == 0) {
-      if (index <= MLUA_TABLE_INLINE_ARRAY_CAP) {
-        Size i;
-        MLuaTableSetArrayInline(th, TRUE);
-        th->ArraySize = (U32)MLUA_TABLE_INLINE_ARRAY_CAP;
-        for (i = 0; i < MLUA_TABLE_INLINE_ARRAY_CAP; i++) {
-          th->InlineArray[i] = MLUA_NIL;
-        }
-        newSize = th->ArraySize;
-      } else {
-        newSize = MLUA_TABLE_INITIAL_ARRAY_SIZE;
+  if (index > th->ArrayLen) {
+    /* Appending (or a no-op nil store just past the end) */
+    if (IsNil(value)) {
+      return TRUE;
+    }
+    cap = MLuaTableArrayCap(th);
+    if (index > cap) {
+      Size newSize = cap ? cap : MLUA_TABLE_INITIAL_ARRAY_SIZE;
+      while (newSize < index) {
+        /* Geometric growth: x2 while small, x1.5 from 1024 slots (the old
+         * flat +256 made large appends quadratic; x1.5 bounds the slack at
+         * 50%, gentler on tiny heaps than x2, and the collector trims what
+         * a settled array never uses). */
+        newSize += newSize >= 1024 ? newSize >> 1 : newSize;
+      }
+      if (!ArrayGrow(L, th, newSize)) {
+        return FALSE;
       }
     }
-    while (newSize < index) {
-      if (newSize >= 1024) {
-        /* Grow geometrically (x1.5): the old flat +256 made large appends
-         * quadratic - filling n slots reallocated n/256 times and copied
-         * O(n^2/512) values (a 500k-element fill did ~1950 reallocations
-         * and constant GC on the abandoned buffers). x1.5 keeps worst-case
-         * overshoot at 50% of the array, gentler on tiny heaps than x2. */
-        newSize += newSize >> 1;
-      } else {
-        newSize *= 2;
-      }
-    }
-    if (index > th->ArraySize && !ArrayGrow(L, th, newSize)) {
-      return FALSE;
-    }
+    th->Array[index - 1] = value;
+    th->ArrayLen = (U32)index;
+    return TRUE;
   }
 
-  MLuaTableArrayData(th)[index - 1] = value;
-
-  /* Update length */
-  if (IsNil(value)) {
-    /* Deleting - shrink length if at end */
-    if (index == th->ArrayLen) {
-      th->ArrayLen--;
-    }
-  } else {
-    if (index > th->ArrayLen) {
-      th->ArrayLen = index;
-    }
+  th->Array[index - 1] = value;
+  /* Deleting the last element shrinks the length; interior nils stay */
+  if (IsNil(value) && index == th->ArrayLen) {
+    th->ArrayLen--;
   }
-
   return TRUE;
 }
 
@@ -543,165 +516,117 @@ static Bool ArraySet(MLuaState *L, MLuaTableHeader *th, Size index,
 /* Hash Part Operations                                                       */
 /* ========================================================================== */
 
-static Bool HashGrow(MLuaState *L, MLuaTableHeader *th) {
-  Size oldCap = th->NodeCapacity;
-  MLuaTableNode *oldNodes = MLuaTableNodeData(th);
-  MLuaTableNode inlineCopy[MLUA_TABLE_INLINE_HASH_CAP];
-  Bool oldInline = MLuaTableHashIsInline(th);
-  Size live;
+/* Rebuild the hash part sized for its live entries plus `extra` more,
+ * dropping deleted nodes. Also the repair path for compaction-stale tables:
+ * every entry is re-slotted by its current HashValue. */
+static Bool HashRebuild(MLuaState *L, MLuaTableHeader *th, Size extra) {
+  MLuaTableNode *oldNodes = th->Nodes;
+  Size oldCap = MLuaTableNodeCap(th);
+  Size live = 0;
   Size newCap;
-  Size newBytes;
   Size i;
+  U32 log;
+  MLuaTableNode *newNodes;
 
-  if (oldInline) {
-    for (i = 0; i < oldCap; i++) {
-      inlineCopy[i] = oldNodes[i];
-    }
-    oldNodes = inlineCopy;
-  }
-
-  /* Size the new table from the LIVE entry count, not the occupied count:
-   * NodeCount includes dead nodes (deletions), which the rebuild below
-   * drops. A delete-heavy table therefore rebuilds at the same or a smaller
-   * capacity instead of doubling forever. live*2+1 keeps the rebuilt table
-   * at most half full, so the insert that triggered the grow always fits. */
-  live = 0;
   for (i = 0; i < oldCap; i++) {
-    if (oldNodes && !IsNil(oldNodes[i].Key) && !IsNil(oldNodes[i].Value)) {
+    if (!IsNil(oldNodes[i].Key) && !IsNil(oldNodes[i].Value)) {
       live++;
     }
   }
-
-  /* The node count lives in NodeState's low bits; capacity (and therefore
-   * count) must stay within that mask. */
-  if (live > ((Size)MLUA_TABLE_NODE_COUNT_MASK / 2)) {
+  if (!NodeLogFor(live + extra, &log)) {
+    L->ErrorMsg = MLUA_E(42, "table overflow");
     return FALSE;
   }
-  newCap = MLUA_TABLE_INITIAL_HASH_SIZE;
-  {
-    Size wanted;
-    if (!MLuaSizeMul(live, 2, &wanted) ||
-        !MLuaSizeAdd(wanted, 1, &wanted)) {
-      return FALSE;
-    }
-    while (newCap < wanted) {
-      if (!MLuaSizeMul(newCap, 2, &newCap)) {
-        return FALSE;
-      }
-    }
-  }
-  if (!MLuaSizeMul(newCap, sizeof(MLuaTableNode), &newBytes)) {
-    return FALSE;
-  }
-
-  MLuaTableNode *newNodes = (MLuaTableNode *)MLuaAllocNC(L, newBytes);
+  /* Allocations never collect, so oldNodes stays valid across this one */
+  newNodes = HashAlloc(L, th, log); /* installs only on success */
   if (!newNodes) {
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return FALSE;
   }
-  MLuaTableSetNodeData(th, newNodes);
-
-  th->NodeCapacity = (U32)newCap;
-  MLuaTableSetNodeCount(th, 0);
-  MLuaTableSetHashInline(th, FALSE);
-
-  /* Initialize new nodes */
-  for (i = 0; i < newCap; i++) {
-    newNodes[i].Key = MLUA_NIL;
-    newNodes[i].Value = MLUA_NIL;
-  }
-
-  /* Reinsert old nodes (live only - dead nodes are dropped here) */
+  newCap = (Size)1 << log;
   for (i = 0; i < oldCap; i++) {
-    if (oldNodes && !IsNil(oldNodes[i].Key) && !IsNil(oldNodes[i].Value)) {
-      U32 hash = HashValue(oldNodes[i].Key);
-      Size slot = hash & (newCap - 1);
-      Size j;
-
-      for (j = 0; j < newCap; j++) {
-        Size idx = (slot + j) & (newCap - 1);
-        if (IsNil(newNodes[idx].Key)) {
-          newNodes[idx] = oldNodes[i];
-          MLuaTableIncNodeCount(th);
-          break;
-        }
+    if (!IsNil(oldNodes[i].Key) && !IsNil(oldNodes[i].Value)) {
+      Size idx = HashValue(oldNodes[i].Key) & (newCap - 1);
+      while (!IsNil(newNodes[idx].Key)) {
+        idx = (idx + 1) & (newCap - 1);
       }
+      newNodes[idx] = oldNodes[i];
+      MLuaTableIncNodeCount(th);
     }
   }
-
-  /* Every entry was just re-slotted by its current HashValue, so any
-   * compaction-induced staleness is repaired as a side effect. */
-  MLuaTableGCHeader(th)->Flags &= (U8)~GCFLAG_HASHSTALE;
-
+  MLUA_GCCLEARFLAG(MLuaTableGCHeader(th), GCFLAG_HASHSTALE);
   return TRUE;
 }
 
 /* Find the node for key, live OR dead (a dead node has its Key preserved and
  * Value nil - see HashSet's delete path). Callers read Value, so a dead node
  * behaves as a miss; HashSet uses the returned dead node to resurrect in
- * place. Probing stops only at a truly-empty slot (Key nil), which dead
- * nodes never are - that is what keeps probe chains intact across deletes.
+ * place. Probing stops only at {nil,nil}; a collected identity key leaves
+ * {nil,false}, so the probe chain remains intact across deletion and GC.
  *
  * A table flagged GCFLAG_HASHSTALE had pointer-hashed keys moved by the
  * compactor, so slot positions no longer match HashValue order; until a
  * rebuild clears the flag (HashRefresh), lookups fall back to scanning every
  * slot, which is hash-order-independent and therefore always correct. */
-static MLuaTableNode *HashFind(MLuaTableHeader *th, MLuaValue key) {
-  MLuaTableNode *nodes;
-  U32 hash;
-  Size slot;
-  Size i;
+/* Raw key equality (keys are never nil, so a nil slot never matches).
+ * Values are canonical: equal strings are one interned object, integers
+ * are inline whenever they fit, so identical bits decide everything except
+ * two distinct boxes of one wide integer on the tagging path. */
+#if MLUA_PTR_SIZE == 8
+#define KeyEqual(a, b) ((a) == (b))
+#else
+static inline Bool KeyEqual(MLuaValue a, MLuaValue b) {
+  return a == b || (IsBoxedInt(a) && IsBoxedInt(b) &&
+                    MLuaGetIntVal(a) == MLuaGetIntVal(b));
+}
+#endif
 
-  if (th->NodeCapacity == 0) {
+static MLuaTableNode *HashFind(MLuaTableHeader *th, MLuaValue key) {
+  MLuaTableNode *nodes = th->Nodes;
+  Size cap = MLuaTableNodeCap(th);
+  Size mask, idx, i;
+
+  if (cap == 0) {
     return NULL;
   }
 
-  nodes = MLuaTableNodeData(th);
-
-  if (MLuaTableGCHeader(th)->Flags & GCFLAG_HASHSTALE) {
-    for (i = 0; i < th->NodeCapacity; i++) {
-      if (!IsNil(nodes[i].Key) && MLuaRawEqual(nodes[i].Key, key)) {
+  if (MLuaTableGCHeader(th)->Info & GCFLAG_HASHSTALE) {
+    for (i = 0; i < cap; i++) {
+      if (KeyEqual(nodes[i].Key, key)) {
         return &nodes[i];
       }
     }
     return NULL;
   }
 
-  hash = HashValue(key);
-  slot = hash & (th->NodeCapacity - 1);
-
-  for (i = 0; i < th->NodeCapacity; i++) {
-    Size idx = (slot + i) & (th->NodeCapacity - 1);
+  mask = cap - 1;
+  idx = HashValue(key) & mask;
+  for (i = 0; i < cap; i++) {
     MLuaTableNode *node = &nodes[idx];
-
-    if (IsNil(node->Key)) {
-      /* Empty slot - key not found */
-      return NULL;
-    }
-
-    if (MLuaRawEqual(node->Key, key)) {
+    if (KeyEqual(node->Key, key)) {
       return node;
     }
+    if (IsNil(node->Key) && IsNil(node->Value)) {
+      return NULL; /* truly empty slot ends the chain */
+    }
+    idx = (idx + 1) & mask;
   }
-
   return NULL;
 }
 
-/* Rebuild a stale table's hash order (see HashFind). HashGrow re-slots every
+/* Rebuild a stale table's hash order (see HashFind). HashRebuild re-slots every
  * live entry by its current HashValue and clears the flag; on OOM the flag
  * stays set and lookups keep using the linear fallback, so staleness is a
  * performance state, never a correctness one. */
 static void HashRefresh(MLuaState *L, MLuaTableHeader *th) {
-  if (MLuaTableGCHeader(th)->Flags & GCFLAG_HASHSTALE) {
-    (void)HashGrow(L, th);
+  if (MLuaTableGCHeader(th)->Info & GCFLAG_HASHSTALE) {
+    (void)HashRebuild(L, th, 0);
   }
 }
 
 static Bool HashSet(MLuaState *L, MLuaTableHeader *th, MLuaValue key,
                     MLuaValue value) {
-  U32 hash;
-  Size slot;
-  Size i;
-  Size threshold;
+  Size cap, mask, idx;
   MLuaTableNode *nodes;
   MLuaTableNode *existing;
 
@@ -717,8 +642,8 @@ static Bool HashSet(MLuaState *L, MLuaTableHeader *th, MLuaValue key,
      * nilling the Key would terminate probe chains early and orphan every
      * later same-chain entry. Dead nodes stay in NodeCount (they still
      * lengthen chains, so they must keep driving the grow trigger) and are
-     * dropped wholesale when HashGrow rebuilds. Assigning a value to a dead
-     * node resurrects it in place. */
+     * dropped wholesale when the part is rebuilt. Assigning a value to a
+     * dead node resurrects it in place. */
     existing->Value = value;
     return TRUE;
   }
@@ -728,48 +653,52 @@ static Bool HashSet(MLuaState *L, MLuaTableHeader *th, MLuaValue key,
     return TRUE;
   }
 
-  /* Check if resize needed */
-  if (th->NodeCapacity == 0) {
-    MLuaTableSetHashInline(th, TRUE);
-    th->NodeCapacity = (U32)MLUA_TABLE_INLINE_HASH_CAP;
-    for (i = 0; i < MLUA_TABLE_INLINE_HASH_CAP; i++) {
-      th->InlineNodes[i].Key = MLUA_NIL;
-      th->InlineNodes[i].Value = MLUA_NIL;
-    }
-  }
-  threshold = (th->NodeCapacity * MLUA_TABLE_LOAD_FACTOR) / 100;
-  if (MLuaTableNodeCount(th) >= th->NodeCapacity ||
-      (!MLuaTableHashIsInline(th) &&
-       MLuaTableNodeCount(th) >= threshold)) {
-    if (!HashGrow(L, th)) {
+  cap = MLuaTableNodeCap(th);
+  if (cap == 0 ||
+      MLuaTableNodeCount(th) >=
+          NodeFits(((th->NodeState & MLUA_TABLE_NODE_LOG_MASK) >>
+                    MLUA_TABLE_NODE_LOG_SHIFT) - 1)) {
+    if (!HashRebuild(L, th, 1)) {
       return FALSE;
     }
+    cap = MLuaTableNodeCap(th);
   }
 
-  /* Insert new node. HashFind above proved the key absent (it probed the
-   * whole chain, dead nodes included), so the first dead node on the probe
-   * path can be reused without another absence check; reuse keeps NodeCount
+  /* Insert. HashFind above proved the key absent (it probed the whole
+   * chain, dead nodes included), so the first free or dead slot on the probe
+   * path is taken; reusing a dead or collected-key node keeps NodeCount
    * unchanged (the slot was already occupied). */
-  nodes = MLuaTableNodeData(th);
-  hash = HashValue(key);
-  slot = hash & (th->NodeCapacity - 1);
-
-  for (i = 0; i < th->NodeCapacity; i++) {
-    Size idx = (slot + i) & (th->NodeCapacity - 1);
-    if (IsNil(nodes[idx].Key)) {
-      nodes[idx].Key = key;
-      nodes[idx].Value = value;
-      MLuaTableIncNodeCount(th);
-      return TRUE;
-    }
-    if (IsNil(nodes[idx].Value)) {
-      nodes[idx].Key = key;
-      nodes[idx].Value = value;
-      return TRUE;
-    }
+  nodes = th->Nodes;
+  mask = cap - 1;
+  idx = HashValue(key) & mask;
+  while (!IsNil(nodes[idx].Key) && !IsNil(nodes[idx].Value)) {
+    idx = (idx + 1) & mask;
   }
+  if (IsNil(nodes[idx].Key) && IsNil(nodes[idx].Value)) {
+    MLuaTableIncNodeCount(th);
+  }
+  nodes[idx].Key = key;
+  nodes[idx].Value = value;
+  return TRUE;
+}
 
-  return FALSE; /* Should never happen with proper resizing */
+/* Make room for `extra` more hash entries in one rebuild (bulk inserts such
+ * as library registration), instead of doubling through every size. */
+Bool MLuaTableReserve(MLuaState *L, MLuaValue tbl, Size extra) {
+  MLuaTableHeader *th;
+  Size cap;
+  if (!IsTable(tbl)) {
+    return FALSE;
+  }
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+  cap = MLuaTableNodeCap(th);
+  if (cap != 0 &&
+      MLuaTableNodeCount(th) + extra <=
+          NodeFits(((th->NodeState & MLUA_TABLE_NODE_LOG_MASK) >>
+                    MLUA_TABLE_NODE_LOG_SHIFT) - 1)) {
+    return TRUE;
+  }
+  return HashRebuild(L, th, extra);
 }
 
 /* ========================================================================== */
@@ -871,13 +800,46 @@ MLuaValue MLuaTableGetField(MLuaState *L, MLuaValue tbl, MLuaValue key) {
   return MLUA_NIL;
 }
 
+/*
+ * Writes into a GUARDED table (MLuaSealLibraries): a sealed library table
+ * takes none, the globals table none to a name sealed with it. Guarded
+ * library tables never have an array part (only such tables are sealed),
+ * so the VM's direct array-slot stores, which need ArrayLen >= 1, cannot
+ * reach one.
+ */
+static Bool WriteAllowed(MLuaState *L, MLuaValue tbl, MLuaTableHeader *th,
+                         MLuaValue key) {
+  if (!(th->NodeState & MLUA_TABLE_GUARDED)) {
+    return TRUE;
+  }
+  if (tbl == L->Globals) {
+    if (IsNil(key) || IsNil(MLuaTableRawGet(L, L->SealedNames, key))) {
+      return TRUE;
+    }
+    L->ErrorMsg = MLUA_E(44, "attempt to assign to a sealed global");
+    return FALSE;
+  }
+  L->ErrorMsg = MLUA_E(45, "attempt to modify a sealed library");
+  return FALSE;
+}
+
+Bool MLuaTableGuard(MLuaState *L, MLuaValue tbl, MLuaValue key) {
+  return !IsTable(tbl) ||
+         WriteAllowed(L, tbl, MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl)),
+                      key);
+}
+
 Bool MLuaTableSetField(MLuaState *L, MLuaValue tbl, MLuaValue key,
                        MLuaValue value) {
+  MLuaTableHeader *th;
   if (!IsTable(tbl) || IsNil(key)) {
     return FALSE;
   }
-  return HashSet(L, MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl)), key,
-                 value);
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+  if (!WriteAllowed(L, tbl, th, key)) {
+    return FALSE;
+  }
+  return HashSet(L, th, key, value);
 }
 
 Bool MLuaTableSet(MLuaState *L, MLuaValue tbl, MLuaValue key, MLuaValue value) {
@@ -891,6 +853,9 @@ Bool MLuaTableSet(MLuaState *L, MLuaValue tbl, MLuaValue key, MLuaValue value) {
 
   gch = (MLuaGCHeader *)GetPtr(tbl);
   th = MLUA_TABLEHEADER(gch);
+  if (!WriteAllowed(L, tbl, th, key)) {
+    return FALSE;
+  }
 
   /* Positive integer keys belong to the contiguous array part. */
   if (IsPositiveInt(key, &index)) {
@@ -924,7 +889,7 @@ Bool MLuaTableSet(MLuaState *L, MLuaValue tbl, MLuaValue key, MLuaValue value) {
     if (IsNil(value)) {
       return TRUE;
     }
-    L->ErrorMsg = "attempt to create a hole in a table array";
+    L->ErrorMsg = MLUA_E(43, "attempt to create a hole in a table array");
     return FALSE;
   }
 
@@ -1005,6 +970,9 @@ Bool MLuaTableArrayRemove(MLuaState *L, MLuaValue tbl, Size pos,
     return FALSE;
   }
   th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+  if (!WriteAllowed(L, tbl, th, MLUA_NIL)) {
+    return FALSE;
+  }
   len = MLuaTableLen(tbl);
   if (len == 0 || pos < 1 || pos > len) {
     return FALSE;
@@ -1041,6 +1009,9 @@ Bool MLuaTableAppend(MLuaState *L, MLuaValue tbl, MLuaValue value) {
 
   gch = (MLuaGCHeader *)GetPtr(tbl);
   th = MLUA_TABLEHEADER(gch);
+  if (!WriteAllowed(L, tbl, th, MLUA_NIL)) {
+    return FALSE;
+  }
 #if MLUA_TABLE_NUM_ARRAYS
   if (MLuaTableArrayKind(th) == MLUA_TABLE_ARRAY_NUM) {
     return TypedArraySet(L, th, TypedLen(th) + 1, value);
@@ -1083,82 +1054,73 @@ MLuaValue MLuaTableGetForward(MLuaValue tbl) {
 
 MLuaValue MLuaTableNext(MLuaState *L, MLuaValue tbl, MLuaValue key,
                         MLuaValue *value) {
-  MLuaGCHeader *gch;
   MLuaTableHeader *th;
   Size i;
-  Bool foundCurrent;
+  Size arrayLen;
+  Size arrayStart = 0;
+  Size hashStart = 0;
   MLuaValue *array;
   MLuaTableNode *nodes;
 
+#if !MLUA_TABLE_NUM_ARRAYS
   UNUSED(L);
+#endif
   if (!IsTable(tbl)) {
     return MLUA_NIL;
   }
-
-  gch = (MLuaGCHeader *)GetPtr(tbl);
-  th = MLUA_TABLEHEADER(gch);
-
-  foundCurrent = IsNil(key); /* Start from beginning if key is nil */
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
   array = MLuaTableArrayData(th);
+  arrayLen = MLuaTableLen(tbl);
+  nodes = MLuaTableNodeData(th);
+
+  /* Resume at the previous key rather than scanning the entire prefix on
+   * every next(): a full array traversal must be O(n), not O(n^2).
+   * HashFind includes deleted keys and uses a linear fallback for stale
+   * pointer hashes. Do not refresh here: rehashing changes iteration order. */
+  if (!IsNil(key)) {
+    Size index;
+    if (IsPositiveInt(key, &index) && index <= arrayLen) {
+      arrayStart = index;
+    } else {
+      MLuaTableNode *node = HashFind(th, key);
+      if (!node) {
+        return MLUA_NIL; /* Preserve unknown-continuation-key behavior. */
+      }
+      arrayStart = arrayLen;
+      hashStart = (Size)(node - nodes) + 1;
+    }
+  }
 
 #if MLUA_TABLE_NUM_ARRAYS
-  /* Typed array part: materialize elements as we pass them. The generic
-   * array loop below is a no-op for NUM tables (ArrayLen is 0). */
   if (MLuaTableArrayKind(th) == MLUA_TABLE_ARRAY_NUM) {
-    Size len = TypedLen(th);
-    for (i = 0; i < len; i++) {
-      if (foundCurrent) {
-        MLuaValue v = TypedArrayGet(L, th, i + 1);
-        if (IsNil(v)) {
-          return MLUA_NIL; /* OOM: ErrorMsg set, caller distinguishes */
-        }
-        *value = v;
-        return MakeInt((I32)(i + 1));
+    if (arrayStart < arrayLen) {
+      MLuaValue v = TypedArrayGet(L, th, arrayStart + 1);
+      if (IsNil(v)) {
+        return MLUA_NIL; /* OOM: ErrorMsg set, caller distinguishes */
       }
-      if (IsInt(key) && MLuaGetIntVal(key) == (I32)(i + 1)) {
-        foundCurrent = TRUE;
-      }
+      *value = v;
+      return MakeInt((I32)(arrayStart + 1));
     }
-  }
+  } else
 #endif
-
-  /* First iterate array part */
-  for (i = 0; i < th->ArrayLen; i++) {
-    MLuaValue arrKey = MakeInt((I32)(i + 1));
-
-    if (foundCurrent) {
+  {
+    for (i = arrayStart; i < arrayLen; i++) {
       if (!IsNil(array[i])) {
         *value = array[i];
-        return arrKey;
+        return MakeInt((I32)(i + 1));
       }
-    } else if (IsInt(key) && MLuaGetIntVal(key) == (I32)(i + 1)) {
-      foundCurrent = TRUE;
     }
   }
 
-  /* Then iterate hash part. Dead nodes (Value nil, deleted) are never
-   * yielded, but their preserved Key still matches the resume scan - so
-   * deleting the current key during a pairs() traversal keeps iterating
-   * from the right position instead of ending early. */
-  nodes = MLuaTableNodeData(th);
-  for (i = 0; i < th->NodeCapacity; i++) {
+  /* Deleted entries can locate the continuation but are never yielded. */
+  for (i = hashStart; i < MLuaTableNodeCap(th); i++) {
     MLuaTableNode *node = &nodes[i];
-
-    if (IsNil(node->Key)) {
-      continue;
-    }
-
-    if (foundCurrent) {
-      if (!IsNil(node->Value)) {
-        *value = node->Value;
-        return node->Key;
-      }
-    } else if (MLuaRawEqual(node->Key, key)) {
-      foundCurrent = TRUE;
+    if (!IsNil(node->Key) && !IsNil(node->Value)) {
+      *value = node->Value;
+      return node->Key;
     }
   }
-
-  return MLUA_NIL; /* End of table */
+  return MLUA_NIL;
 }
 
 /* ========================================================================== */
@@ -1172,8 +1134,8 @@ MLuaStatus MLuaTableGetSafe(MLuaState *L, MLuaValue tbl, MLuaValue key,
                             MLuaValue *out) {
   /* Type check: must be a table */
   if (!IsTable(tbl)) {
-    L->ErrorMsg = IsNil(tbl) ? "attempt to index a nil value"
-                             : "attempt to index a non-table value";
+    L->ErrorMsg = IsNil(tbl) ? MLUA_E(47, "attempt to index a nil value")
+                             : MLUA_E(48, "attempt to index a non-table value");
     return MLUA_ERR_RUNTIME;
   }
 
@@ -1188,6 +1150,23 @@ MLuaStatus MLuaTableGetSafe(MLuaState *L, MLuaValue tbl, MLuaValue key,
       MLuaValue v = MLuaTableArrayData(th)[i - 1];
       if (!IsNil(v)) {
         *out = v;
+        return MLUA_OK;
+      }
+    }
+  }
+
+  /* Fast path: a string key (t.field, t.method) present in the hash part
+   * -- one probe, no generic dispatch. Misses (absent or dead keys, which
+   * consult the Forward chain) and compaction-stale tables take the
+   * generic route. Measured 23% on field-heavy code; a per-site/per-key
+   * inline cache in front of this probe measured SLOWER (the probe is
+   * already one hash load and one compare). */
+  if (IsAnyString(key)) {
+    MLuaTableHeader *th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+    if (th->Nodes && !(MLuaTableGCHeader(th)->Info & GCFLAG_HASHSTALE)) {
+      MLuaTableNode *node = HashFind(th, key);
+      if (node && !IsNil(node->Value)) {
+        *out = node->Value;
         return MLUA_OK;
       }
     }
@@ -1209,8 +1188,8 @@ MLuaStatus MLuaTableSetSafe(MLuaState *L, MLuaValue tbl, MLuaValue key,
                             MLuaValue value) {
   /* Type check: must be a table */
   if (!IsTable(tbl)) {
-    L->ErrorMsg = IsNil(tbl) ? "attempt to index a nil value"
-                             : "attempt to index a non-table value";
+    L->ErrorMsg = IsNil(tbl) ? MLUA_E(47, "attempt to index a nil value")
+                             : MLUA_E(48, "attempt to index a non-table value");
     return MLUA_ERR_RUNTIME;
   }
 
@@ -1224,6 +1203,33 @@ MLuaStatus MLuaTableSetSafe(MLuaState *L, MLuaValue tbl, MLuaValue key,
       MLuaTableArrayData(th)[i - 1] = value;
       return MLUA_OK;
     }
+    /* ... and an append within capacity (t[#t + 1] = v, row building).
+     * Only past the first element: the first store of a virgin array
+     * decides typed-NUM promotion in MLuaTableSet. Sealed (guarded)
+     * tables have no array part, so they never get here. Lives here, not
+     * in RunVM: every fast path inlined into the dispatch loop shifts its
+     * register allocation (an inlined copy cost `loop` 9%). */
+    if (i >= 2 && (U32)i == th->ArrayLen + 1 &&
+        (Size)i <= MLuaTableArrayCap(th)) {
+      MLuaTableArrayData(th)[i - 1] = value;
+      th->ArrayLen = (U32)i;
+      return MLUA_OK;
+    }
+  }
+
+  /* Fast path: overwrite a live string-keyed entry in place (the store
+   * half of the field fast path above). New keys, deletions (nil),
+   * guarded and compaction-stale tables take the generic route. */
+  if (IsAnyString(key) && !IsNil(value)) {
+    MLuaTableHeader *th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+    if (th->Nodes && !(th->NodeState & MLUA_TABLE_GUARDED) &&
+        !(MLuaTableGCHeader(th)->Info & GCFLAG_HASHSTALE)) {
+      MLuaTableNode *node = HashFind(th, key);
+      if (node && !IsNil(node->Value)) {
+        node->Value = value;
+        return MLUA_OK;
+      }
+    }
   }
 
   L->ErrorMsg = NULL;
@@ -1231,7 +1237,7 @@ MLuaStatus MLuaTableSetSafe(MLuaState *L, MLuaValue tbl, MLuaValue key,
     /* MLuaTableSet sets a specific message for the hole case; fall back to a
        generic one for other failures (e.g. allocation failure). */
     if (!L->ErrorMsg) {
-      L->ErrorMsg = "table operation failed";
+      L->ErrorMsg = MLUA_E(46, "table operation failed");
     }
     return MLUA_ERR_RUNTIME;
   }

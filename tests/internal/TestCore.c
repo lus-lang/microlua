@@ -4,6 +4,8 @@
  */
 
 #include "MLuaCore.h"
+#include "library/MLuaFastMath.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -250,11 +252,54 @@ TEST(StrChr_Null) {
 /* Main                                                                       */
 /* ========================================================================== */
 
+/* MLUA_FAST_MATH's documented error bounds (MLuaFastMath.h), across the
+ * binary32 normal range, plus the exact fallbacks at the edges */
+static double RelErr(double got, double want, double floor) {
+  double d = got - want;
+  double m = want < 0 ? -want : want;
+  if (d < 0) d = -d;
+  return d / (m > floor ? m : floor);
+}
+
+TEST(FastMathErrorBounds) {
+  double x, worst = 0;
+  for (x = 1.2e-38; x < 3.3e38; x *= 1.0137) {
+    double e = RelErr(MLuaFastSqrt(x), sqrt(x), 0);
+    if (e > worst) worst = e;
+  }
+  ASSERT(worst <= 5e-6);
+  worst = 0;
+  for (x = -86.9; x < 87.9; x += 0.00731) {
+    double e = RelErr(MLuaFastExp(x), exp(x), 0);
+    if (e > worst) worst = e;
+  }
+  ASSERT(worst <= 3e-6);
+  worst = 0;
+  for (x = 1.2e-38; x < 3.3e38; x *= 1.0071) {
+    double e = RelErr(MLuaFastLog(x), log(x), 1.0);
+    if (e > worst) worst = e;
+  }
+  for (x = 0.5; x < 2.0; x += 0.000123) { /* around log's zero */
+    double e = RelErr(MLuaFastLog(x), log(x), 1.0);
+    if (e > worst) worst = e;
+  }
+  ASSERT(worst <= 2e-7);
+  /* outside the trick's range: the exact functions */
+  ASSERT(MLuaFastSqrt(0.0) == 0.0);
+  ASSERT(MLuaFastSqrt(-1.0) != MLuaFastSqrt(-1.0)); /* NaN */
+  ASSERT(MLuaFastExp(0.0) == 1.0);
+  ASSERT(MLuaFastExp(-1000.0) == 0.0);
+  ASSERT(MLuaFastExp(1000.0) > 1e308);
+  ASSERT(MLuaFastLog(0.0) < -1e308);
+  ASSERT(MLuaFastLog(1e300) == log(1e300));
+}
+
 int main(void) {
   printf("MicroLua Core Tests\n");
   printf("===================\n\n");
 
   printf("Memory Functions:\n");
+  RUN_TEST(FastMathErrorBounds);
   RUN_TEST(MemCpy_Basic);
   RUN_TEST(MemCpy_Empty);
   RUN_TEST(MemSet_Basic);

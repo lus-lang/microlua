@@ -57,11 +57,15 @@ typedef UPtr MLuaValue;
 #define NANTYPE_NIL 0
 #define NANTYPE_FALSE 1
 #define NANTYPE_TRUE 2
-#define NANTYPE_INT 3
 #define NANTYPE_PTR 4
 #define NANTYPE_LIGHTFUNC 5
 #define NANTYPE_SHORTSTR 6
-/* 7-15: Reserved */
+/* 3, 7-14: Reserved */
+/* Integers take the all-ones type: the top 17 bits of an int are all set
+ * and no other value has them all set, so "is an int" is one shift and
+ * compare, and "are both ints" one AND more (MLuaBothInlineInt) */
+#define NANTYPE_INT 15
+#define NANBOX_INT_TOP 0x1FFFFU /* (v >> NANBOX_TYPE_SHIFT) of every int */
 
 #define MLUA_SHORTSTR_MAX 5
 
@@ -82,7 +86,7 @@ typedef UPtr MLuaValue;
 
 /* Legacy compatibility macros (map to NaN-boxing) */
 #define TAG_PTR 4
-#define TAG_INT 3
+#define TAG_INT 15 /* NANTYPE_INT */
 #define TAG_SPECIAL 0 /* Not used directly */
 #define TAG_SHORTSTR 6
 #define TAG_LIGHTFUNC 5
@@ -96,12 +100,14 @@ typedef UPtr MLuaValue;
 /* ========================================================================== */
 
 #define TAG_PTR 0       /* 000: Heap pointer (mask low 3 bits) */
-#define TAG_INT 1       /* 001: Signed integer (upper bits) */
+#define TAG_INT 7       /* 111: Signed integer (upper bits). All ones, so
+                           two values are both ints iff their AND has it
+                           (MLuaBothInlineInt) */
 #define TAG_SPECIAL 2   /* 010: nil=0, false=1, true=2 in upper bits */
 #define TAG_SHORTSTR 3  /* 011: 3 bytes of inline string data */
 #define TAG_LIGHTFUNC 4 /* 100: Index into registered C function table */
 #define TAG_FLOAT 5     /* 101: Not used on 32-bit (heap allocated) */
-/* 6-7: Reserved */
+/* 1, 6: Reserved */
 
 #define TAG_MASK 7 /* Low 3 bits */
 #define TAG_BITS 3
@@ -143,10 +149,11 @@ typedef UPtr MLuaValue;
 #define IsDouble(v) (((v) >> 48) < 0xFFF8U)
 #define GetNanType(v) (((v) >> NANBOX_TYPE_SHIFT) & 0xF)
 #define IsPtr(v) (!IsDouble(v) && GetNanType(v) == NANTYPE_PTR)
-#define IsInt(v) (!IsDouble(v) && GetNanType(v) == NANTYPE_INT)
+#define IsInt(v) (((v) >> NANBOX_TYPE_SHIFT) == NANBOX_INT_TOP)
 /* Inline (non-boxed) integer test. On the NaN-boxing path every integer is
  * inline, so this is identical to IsInt. */
-#define IsInlineInt(v) (!IsDouble(v) && GetNanType(v) == NANTYPE_INT)
+#define IsInlineInt(v) (((v) >> NANBOX_TYPE_SHIFT) == NANBOX_INT_TOP)
+#define MLuaBothInlineInt(a, b) ((((a) & (b)) >> NANBOX_TYPE_SHIFT) == NANBOX_INT_TOP)
 #define IsShortStr(v) (!IsDouble(v) && GetNanType(v) == NANTYPE_SHORTSTR)
 #define IsLightFunc(v) (!IsDouble(v) && GetNanType(v) == NANTYPE_LIGHTFUNC)
 #define IsInlineFloat(v) IsDouble(v)
@@ -161,6 +168,7 @@ typedef UPtr MLuaValue;
  * IsInt is widened to include them separately, so paths that must treat only
  * the inline tag as an integer (array indices, next()) use IsInlineInt. */
 #define IsInlineInt(v) (GetTag(v) == TAG_INT)
+#define MLuaBothInlineInt(a, b) (GetTag((a) & (b)) == TAG_INT)
 #define IsSpecial(v) (GetTag(v) == TAG_SPECIAL)
 #define IsShortStr(v) (GetTag(v) == TAG_SHORTSTR)
 #define IsLightFunc(v) (GetTag(v) == TAG_LIGHTFUNC)
@@ -315,6 +323,26 @@ static inline I32 MLuaI32Neg(I32 a) {
   return MLuaI32FromBits(0U - (U32)a);
 }
 
+/* C-truncated a % d for d != 0 and not (MLUA_INT_MIN, -1). With
+ * MLUA_INT_MOD_POW2 a power-of-two |d| needs no division -- the low bits,
+ * moved below zero for a negative dividend -- which matters on cores
+ * without a divider (eZ80, Cortex-M0, RV32 without M: % is a library loop
+ * there). With a hardware divider the extra test only costs (~12% on a
+ * %-bound loop on arm64), hence the knob. */
+static inline I32 MLuaI32Mod(I32 a, I32 d) {
+#if MLUA_INT_MOD_POW2
+  U32 m = d < 0 ? 0U - (U32)d : (U32)d;
+  if ((m & (m - 1)) == 0) {
+    U32 r = (U32)a & (m - 1);
+    if (a < 0 && r) {
+      r -= m; /* wraps to the negative remainder */
+    }
+    return MLuaI32FromBits(r);
+  }
+#endif
+  return a % d;
+}
+
 /* Largest/smallest integer that fits inline (without a heap box). On the
  * NaN-boxing path the inline int holds a full 32 bits, so this is the whole I32
  * range; on the 32-bit tagging path it holds 29 (3-bit tag), so wider values
@@ -341,11 +369,8 @@ static inline I32 MLuaI32Neg(I32 a) {
 /* GC Object Header (Per Spec)                                                */
 /* ========================================================================== */
 /*
- * Every heap object begins with a compact header:
- *   Byte 0: flags = [7:ROM][6:Pinned][5:Marked][4:Reserved][3-0:Type]
- *   Bytes 1+: Variable-length size (Varint/LEB128) for variable-size objects
- *
- * Fixed-size objects (upvalue, proto header) have implicit size.
+ * Every heap object begins with MLuaGCHeader: a forwarding pointer, an
+ * aligned byte span, and type/GC flags. The span includes this header.
  */
 
 /* Object types (stored in low 4 bits of flags) */
@@ -357,9 +382,8 @@ static inline I32 MLuaI32Neg(I32 a) {
 #define OBJTYPE_UPVALUE 0x06  /* Open upvalue */
 #define OBJTYPE_THREAD 0x07   /* Coroutine */
 #define OBJTYPE_NUMBER 0x08   /* Heap-allocated floating point */
-#define OBJTYPE_RAW 0x09      /* Raw buffer (MLuaAlloc payload): pinned,
-                                 always live, no references — makes the GC
-                                 heap walk well-defined */
+#define OBJTYPE_RAW 0x09      /* Movable raw buffer: marked through its owner,
+                                 no references in the payload */
 #define OBJTYPE_INT 0x0A      /* Heap-boxed 32-bit integer (tagging path only) */
 
 /* Flag bits in header byte */
@@ -367,40 +391,53 @@ static inline I32 MLuaI32Neg(I32 a) {
 #define GCFLAG_HASHSTALE 0x10 /* Bit 4: TABLE only - a pointer-hashed key
                                  moved in compaction; slots no longer match
                                  HashValue order until the table rehashes */
+#define GCFLAG_FRESH 0x10     /* Bit 4: RAW only - buffer grew since the
+                                 last collection (exempt from GC trimming) */
+#define GCFLAG_PACKED 0x10    /* Bit 4: PROTO only - parts live inside the
+                                 proto object (see MLuaProtoNewPacked) */
+#define GCFLAG_UVOPEN 0x10    /* Bit 4: UPVALUE only - still open (Location
+                                 aliases a stack slot, not its own Closed) */
 #define GCFLAG_MARKED 0x20    /* Bit 5: marked by GC */
 #define GCFLAG_PINNED 0x40    /* Bit 6: pinned (don't move) */
 #define GCFLAG_ROM 0x80       /* Bit 7: read-only memory */
 
 /*
- * GC Object Header.
- * CachedSize is the full ALIGNED span the object occupies (header + data +
- * padding) so the linear heap walk steps exactly to the next header.
- * Forward holds the relocation target during a mark-compact cycle; keeping
- * it in the header (Lisp-2's "extra field") means computing addresses never
- * clobbers object data the update phase still needs (Location, Proto, ...).
- * MicroLua heaps are intentionally tiny; a 32-bit span is enough and keeps the
- * 64-bit object header at 16 bytes.
+ * GC Object Header: two 32-bit words on every target (8 bytes).
+ *
+ * Info packs the object's flags (low 8 bits) and its full ALIGNED span
+ * (header + data + padding) in MLUA_ALIGNMENT units (high 24 bits), so the
+ * linear heap walk steps exactly to the next header. One object spans at
+ * most MLUA_GC_MAX_SPAN bytes (128 MiB at the default 8-byte alignment);
+ * larger allocations fail like any other out-of-memory.
+ *
+ * Link is collector scratch, dead outside a collection. In a constrained
+ * heap it threads the mark phase's gray list and then holds the Lisp-2
+ * forwarding address, both as byte OFFSETS from HeapBase (0 = none; offset 0
+ * is the MLuaState itself, never an object). Keeping the forwarding word
+ * outside the payload means computing addresses never clobbers object data
+ * the update phase still needs. Vector-mode objects are not in one address
+ * range; their gray link lives in the allocator's block prefix instead.
+ *
+ * Constrained heaps are therefore limited to 4 GiB (checked at creation).
+ * Object ADDRESSES align to MLUA_ALIGNMENT; the tagging path's low-bit tags
+ * depend on it.
  */
-/* Aligned to MLUA_GC_HEADER_ALIGN (default MLUA_ALIGNMENT) so the payload
- * that follows (at offset sizeof(MLuaGCHeader)) is aligned to what the port
- * can tolerate. With the default, the header pads to 16 bytes on both the
- * 64-bit and 32-bit paths and payloads are MLUA_ALIGNMENT-aligned. A port
- * with no hardware alignment requirements can lower MLUA_GC_HEADER_ALIGN to
- * pack the header (8 bytes with a 3-byte pointer), paying with unaligned
- * payload fields. Object ADDRESSES still align to MLUA_ALIGNMENT either way:
- * CachedSize spans stay ALIGN_UP'd, which the tagging path's low-bit tags
- * depend on. */
 typedef struct {
-  void *Forward;   /* Compaction forwarding address (GC use only) */
-  U32 CachedSize;  /* Total aligned span including header */
-  U8 Flags; /* [7:ROM][6:Pinned][5:Marked][4:Reserved][3-0:Type] */
+  U32 Link; /* GC scratch: gray link, then forwarding offset */
+  U32 Info; /* [31:8] span / MLUA_ALIGNMENT, [7:0] flags */
 } MLUA_ALIGNAS(MLUA_GC_HEADER_ALIGN) MLuaGCHeader;
+
+#define MLUA_GC_SPAN_SHIFT 8
+#define MLUA_GC_MAX_SPAN ((Size)0x00FFFFFFU * (Size)MLUA_ALIGNMENT)
 
 /* The payload begins at sizeof(MLuaGCHeader); if the (possibly empty)
  * MLUA_ALIGNAS fallback did not pad the struct to the promised alignment,
  * payload fields would silently misalign. */
 MLUA_STATIC_ASSERT(sizeof(MLuaGCHeader) % MLUA_GC_HEADER_ALIGN == 0,
                    "GC header size must be a multiple of its alignment");
+MLUA_STATIC_ASSERT(sizeof(MLuaGCHeader) <= MLUA_ALIGNMENT ||
+                       sizeof(MLuaGCHeader) % MLUA_ALIGNMENT == 0,
+                   "GC header must keep spans alignment-sized");
 #if MLUA_PTR_SIZE != 8
 /* Alignment tagging stores 3 tag bits in the pointer's low bits, so heap
  * object addresses must stay 8-aligned regardless of the header packing. */
@@ -408,8 +445,20 @@ MLUA_STATIC_ASSERT(MLUA_ALIGNMENT >= 8,
                    "the tagging path needs 8-aligned object addresses");
 #endif
 
-/* Get object type from header */
-#define MLUA_OBJTYPE(h) ((h)->Flags & GCFLAG_TYPE_MASK)
+/* Flag byte, type, and span accessors */
+#define MLUA_GCFLAGS(h) ((U8)((h)->Info & 0xFFU))
+#define MLUA_GCSETFLAG(h, f) ((h)->Info |= (U32)(f))
+#define MLUA_GCCLEARFLAG(h, f) ((h)->Info &= ~(U32)(f))
+#define MLUA_OBJTYPE(h) ((U8)((h)->Info & GCFLAG_TYPE_MASK))
+#define MLUA_OBJSPAN(h)                                                        \
+  ((Size)((h)->Info >> MLUA_GC_SPAN_SHIFT) * (Size)MLUA_ALIGNMENT)
+/* span must be an MLUA_ALIGNMENT multiple <= MLUA_GC_MAX_SPAN */
+#define MLUA_GCINFO(type, span)                                                \
+  ((((U32)((span) / MLUA_ALIGNMENT)) << MLUA_GC_SPAN_SHIFT) | (U32)(type))
+static inline void MLuaGCSetSpan(MLuaGCHeader *h, Size span) {
+  h->Info = (h->Info & 0xFFU) |
+            ((U32)(span / MLUA_ALIGNMENT) << MLUA_GC_SPAN_SHIFT);
+}
 
 /* Get pointer to object data (after header) */
 #define MLUA_OBJDATA(h) ((void *)((U8 *)(h) + sizeof(MLuaGCHeader)))

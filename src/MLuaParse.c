@@ -6,6 +6,7 @@
 #include "MLuaParse.h"
 #include "MLuaVerify.h"
 #include "MLuaString.h"
+#include "MLuaTable.h"
 
 /* ========================================================================== */
 /* Line Info Helper                                                           */
@@ -46,7 +47,7 @@ static void Error(MLuaParser *p, const char *msg) {
 
 static Bool EnterParseDepth(MLuaParser *p) {
   if (p->ParseDepth >= MLUA_PARSE_MAX_DEPTH) {
-    Error(p, "source nesting too deep");
+    Error(p, MLUA_E(13, "source nesting too deep"));
     return FALSE;
   }
   p->ParseDepth++;
@@ -80,7 +81,7 @@ static Bool Match(MLuaParser *p, MLuaTokenType t) {
 
 static void Expect(MLuaParser *p, MLuaTokenType t) {
   if (!Check(p, t)) {
-    Error(p, "unexpected token");
+    Error(p, MLUA_E(12, "unexpected token"));
     return;
   }
   Advance(p);
@@ -98,6 +99,68 @@ static void StackPush(MLuaParser *p, int count) {
 }
 
 static void StackPop(MLuaParser *p, int count) { p->FS->StackLevel -= count; }
+
+/*
+ * Emit a constant-operand instruction (LOADK and the fused *_K ops).
+ * Indices past 255 do not fit the operand byte, so -- per the ISA's
+ * push-the-large-operand rule -- they load as LOADINT hi; LOADKX lo and a
+ * fused op falls back to its unfused sequence. (Every K emission goes
+ * through here: casting the index to U8 silently loaded the wrong
+ * constant in functions with more than 256 of them.)
+ */
+#define MLUA_MAX_CONSTANTS (127 * 256 + 256)
+static void EmitKOp(MLuaParser *p, MLuaOpCode op, int k) {
+  MLuaFuncState *fs = p->FS;
+  if (k < 0) {
+    Error(p, fs->Proto->ConstantsSize >= MLUA_MAX_CONSTANTS
+                 ? MLUA_E(14, "too many constants in function")
+                 : MLUA_E(4, "out of memory"));
+    return;
+  }
+  if (k <= 255) {
+    MLuaEmitOpB(fs, op, (U8)k);
+    return;
+  }
+  if (k >= MLUA_MAX_CONSTANTS) {
+    Error(p, MLUA_E(14, "too many constants in function"));
+    return;
+  }
+  /* The far sequences need at most two slots above the op's own operands
+   * (SELF_K's DUP plus the index); callers account the net effect. */
+  StackPush(p, 2);
+  StackPop(p, 2);
+  if (op == OP_SELF_K) {
+    MLuaEmitOp(fs, OP_DUP); /* [t] -> [t, t] */
+  }
+  MLuaEmitOpB(fs, OP_LOADINT, (U8)(k >> 8));
+  MLuaEmitOpB(fs, OP_LOADKX, (U8)(k & 0xFF));
+  switch (op) {
+  case OP_GETFIELD_K: /* [t, k] -> [v] */
+    MLuaEmitOp(fs, OP_GETTABLE);
+    break;
+  case OP_SELF_K: /* [t, t, k] -> [t, m] -> [m, t] */
+    MLuaEmitOp(fs, OP_GETTABLE);
+    MLuaEmitOp(fs, OP_SWAP);
+    break;
+  case OP_SETFIELD_K: /* [t, v, k] -> [t, k, v] -> [t] */
+    MLuaEmitOp(fs, OP_SWAP);
+    MLuaEmitOp(fs, OP_SETTABLE);
+    break;
+  case OP_SETFIELD_K_POP: /* [t, v, k] -> [t, k, v] -> [] */
+    MLuaEmitOp(fs, OP_SWAP);
+    MLuaEmitOp(fs, OP_SETTABLE_POP);
+    break;
+  case OP_GETGLOBAL_K: /* [k] -> [v] */
+    MLuaEmitOp(fs, OP_GETGLOBAL);
+    break;
+  case OP_SETGLOBAL_K: /* [v, k] -> [k, v] -> [] */
+    MLuaEmitOp(fs, OP_SWAP);
+    MLuaEmitOp(fs, OP_SETGLOBAL);
+    break;
+  default: /* OP_LOADK: the pushed constant is the result */
+    break;
+  }
+}
 
 /* ========================================================================== */
 /* Local Variables                                                            */
@@ -136,7 +199,7 @@ static void AddLocal(MLuaParser *p, const char *name, Size len) {
   /* Slots are addressed by u8 operands; 255 is the hard cap (like Lua's
    * MAXVARS). */
   if (fs->NumLocals >= 255) {
-    Error(p, "too many local variables (max 255)");
+    Error(p, MLUA_E(15, "too many local variables (max 255)"));
     return;
   }
 
@@ -151,22 +214,22 @@ static void AddLocal(MLuaParser *p, const char *name, Size len) {
     if (fs->LocalsCap == 0) {
       newCap = 8;
     } else if (!MLuaSizeMul(fs->LocalsCap, 2, &newCap)) {
-      Error(p, "too many local variables");
+      Error(p, MLUA_E(16, "too many local variables"));
       return;
     }
     if (!MLuaSizeMul(newCap, elemSize, &allocSize)) {
-      Error(p, "too many local variables");
+      Error(p, MLUA_E(16, "too many local variables"));
       return;
     }
     void *mem = MLuaAlloc(p->L, allocSize);
     if (!mem) {
-      Error(p, "out of memory");
+      Error(p, MLUA_E(4, "out of memory"));
       return;
     }
     /* Simple realloc simulation */
     if (fs->Locals) {
       if (!MLuaSizeMul(fs->LocalsSize, elemSize, &copySize)) {
-        Error(p, "too many local variables");
+        Error(p, MLUA_E(16, "too many local variables"));
         return;
       }
       MemCpy(mem, fs->Locals, copySize);
@@ -213,22 +276,22 @@ static Bool GrowScopeStack(MLuaParser *p) {
   if (fs->ScopeCap == 0) {
     newCap = 8;
   } else if (!MLuaSizeMul(fs->ScopeCap, 2, &newCap)) {
-    Error(p, "scope nesting too deep");
+    Error(p, MLUA_E(17, "scope nesting too deep"));
     return FALSE;
   }
   if (!MLuaSizeMul(newCap, sizeof(fs->Scopes[0]), &bytes)) {
-    Error(p, "scope nesting too deep");
+    Error(p, MLUA_E(17, "scope nesting too deep"));
     return FALSE;
   }
   mem = MLuaAlloc(p->L, bytes);
 
   if (!mem) {
-    Error(p, "out of memory");
+    Error(p, MLUA_E(4, "out of memory"));
     return FALSE;
   }
   if (fs->Scopes) {
     if (!MLuaSizeMul(fs->ScopeTop, sizeof(fs->Scopes[0]), &copyBytes)) {
-      Error(p, "scope nesting too deep");
+      Error(p, MLUA_E(17, "scope nesting too deep"));
       return FALSE;
     }
     MemCpy(mem, fs->Scopes, copyBytes);
@@ -338,7 +401,7 @@ static int AddUpval(MLuaParser *p, MLuaFuncState *fs, const char *name,
                     Size len, U8 inStack, U8 index) {
   /* Upvalue indices are u8 operands; 255 is the hard cap (Lua's MAXUPVAL). */
   if (fs->UpvalsSize >= 255) {
-    Error(p, "too many upvalues (max 255)");
+    Error(p, MLUA_E(18, "too many upvalues (max 255)"));
     return -1;
   }
 
@@ -351,21 +414,21 @@ static int AddUpval(MLuaParser *p, MLuaFuncState *fs, const char *name,
     if (fs->UpvalsCap == 0) {
       newCap = 4;
     } else if (!MLuaSizeMul(fs->UpvalsCap, 2, &newCap)) {
-      Error(p, "too many upvalues");
+      Error(p, MLUA_E(19, "too many upvalues"));
       return -1;
     }
     if (!MLuaSizeMul(newCap, elemSize, &bytes)) {
-      Error(p, "too many upvalues");
+      Error(p, MLUA_E(19, "too many upvalues"));
       return -1;
     }
     mem = MLuaAlloc(p->L, bytes);
     if (!mem) {
-      Error(p, "out of memory");
+      Error(p, MLUA_E(4, "out of memory"));
       return -1;
     }
     if (fs->Upvals) {
       if (!MLuaSizeMul(fs->UpvalsSize, elemSize, &copyBytes)) {
-        Error(p, "too many upvalues");
+        Error(p, MLUA_E(19, "too many upvalues"));
         return -1;
       }
       MemCpy(mem, fs->Upvals, copyBytes);
@@ -508,11 +571,12 @@ static MLuaFwdJump EmitFwdJump(MLuaParser *p, MLuaOpCode op) {
   }
   j.K = MLuaAddConstantRaw(fs, MakeInt(0));
   if (j.K < 0 || j.K > 255) {
-    Error(p, "too many constants in function");
+    Error(p, MLUA_E(14, "too many constants in function"));
     j.K = -1;
     j.Pos = 0;
     return j;
   }
+  MLuaMarkPosConstant(fs, j.K);
   MLuaEmitOpB(fs, OP_LOADK, (U8)j.K);
   MLuaEmitOp(fs, OP_JMP_S);
   j.Pos = MLuaCodePos(fs); /* Offset origin: right after JMP_S */
@@ -567,9 +631,10 @@ static void EmitBackJump(MLuaParser *p, MLuaOpCode op, Size target) {
     }
     k = MLuaAddConstantRaw(fs, MakeInt(0));
     if (k < 0 || k > 255) {
-      Error(p, "too many constants in function");
+      Error(p, MLUA_E(14, "too many constants in function"));
       return;
     }
+    MLuaMarkPosConstant(fs, k);
     MLuaEmitOpB(fs, OP_LOADK, (U8)k);
     MLuaEmitOp(fs, OP_LOOP_S);
     afterPos = MLuaCodePos(fs);
@@ -598,21 +663,21 @@ static void PushPatch(MLuaParser *p, MLuaFwdJump j, Bool isBreak) {
     if (fs->PatchCap == 0) {
       newCap = 8;
     } else if (!MLuaSizeMul(fs->PatchCap, 2, &newCap)) {
-      Error(p, "too many pending jumps");
+      Error(p, MLUA_E(20, "too many pending jumps"));
       return;
     }
     if (!MLuaSizeMul(newCap, sizeof(MLuaFwdJump), &bytes)) {
-      Error(p, "too many pending jumps");
+      Error(p, MLUA_E(20, "too many pending jumps"));
       return;
     }
     mem = MLuaAlloc(p->L, bytes);
     if (!mem) {
-      Error(p, "out of memory");
+      Error(p, MLUA_E(4, "out of memory"));
       return;
     }
     if (fs->PatchStack) {
       if (!MLuaSizeMul(fs->PatchTop, sizeof(MLuaFwdJump), &copyBytes)) {
-        Error(p, "too many pending jumps");
+        Error(p, MLUA_E(20, "too many pending jumps"));
         return;
       }
       MemCpy(mem, fs->PatchStack, copyBytes);
@@ -807,6 +872,24 @@ static void EmitCallOp(MLuaParser *p, MLuaOpCode op, U8 operand) {
   MLuaFuncState *fs = p->FS;
   MLuaEmitOpB(fs, op, operand);
   fs->LastCallEnd = MLuaCodePos(fs);
+  fs->IntrCallEnd = 0; /* the caller re-arms it for an eligible call */
+}
+
+/* Pin a trailing call to n results. A sealed-library call eligible for an
+ * intrinsic becomes it when n == 1: CALL B -> INTRINSIC id in place (both
+ * two bytes; the instruction leaves exactly one value). */
+static void EmitAdjust(MLuaParser *p, U8 n) {
+  MLuaFuncState *fs = p->FS;
+  Size end = MLuaCodePos(fs);
+  if (n == 1 && fs->IntrCallEnd != 0 && fs->IntrCallEnd == end &&
+      fs->LastCallEnd == end && fs->Proto->Code[end - 2] == OP_CALL) {
+    fs->Proto->Code[end - 2] = (U8)OP_INTRINSIC;
+    fs->Proto->Code[end - 1] = fs->IntrId;
+    fs->IntrCallEnd = 0;
+    fs->LastCallEnd = 0; /* now a single-value instruction */
+    return;
+  }
+  MLuaEmitOpB(fs, OP_ADJUST, n);
 }
 
 /* Does the code emitted so far end exactly with a multi-result producer? */
@@ -817,7 +900,7 @@ static Bool EndsWithMultret(MLuaFuncState *fs) {
 /* In a single-value context: pin a trailing call to exactly one result */
 static void AdjustTo1(MLuaParser *p) {
   if (EndsWithMultret(p->FS)) {
-    MLuaEmitOpB(p->FS, OP_ADJUST, 1);
+    EmitAdjust(p, 1);
   }
 }
 
@@ -888,10 +971,95 @@ static Bool TryFuseAddSet(MLuaFuncState *fs, U8 slot) {
 #define TryFuseAddSet(fs, slot) (FALSE)
 #endif /* MLUA_PARSE_FUSE_LOCALS */
 
+/* ---- Sealed libraries ----------------------------------------------------
+ * Under MLuaSealLibraries every global defined at seal time is read-only
+ * and every library table immutable, so a read of one is a compile-time
+ * constant: functions, numbers and strings load as constants (LOADK), and
+ * `lib.field` resolves without touching _G or the library table. */
+
+/* The value bound to name in tbl (sealed tables only), or nil */
+static MLuaValue SealedGet(MLuaParser *p, MLuaValue tbl, const char *name,
+                           Size len) {
+  MLuaValue key = MLuaStringNew(p->L, name, len);
+  if (IsNil(key)) {
+    return MLUA_NIL; /* OOM: just no binding; the plain read still works */
+  }
+  return MLuaTableRawGet(p->L, tbl, key);
+}
+
+static Bool SealedConstant(MLuaValue v) {
+  return IsLightFunc(v) || MLuaIsNumber(v) || IsAnyString(v);
+}
+
+static Bool SealedLibTable(MLuaValue v) {
+  return IsTable(v) &&
+         (MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(v))->NodeState &
+          MLUA_TABLE_GUARDED);
+}
+
+/* Load a sealed value as a constant; a library function also arms the
+ * intrinsic lowering of a call to it */
+static void EmitSealedConstant(MLuaParser *p, MLuaValue v, const char *lib,
+                               const char *name, Size len) {
+  MLuaFuncState *fs = p->FS;
+  int k = MLuaAddConstant(fs, v);
+  U8 i;
+  if (k < 0) {
+    Error(p, MLUA_E(14, "too many constants in function"));
+    return;
+  }
+  EmitKOp(p, OP_LOADK, k);
+  fs->BuiltinEnd = MLuaCodePos(fs);
+  fs->BuiltinIntr = 0xFF;
+  for (i = 0; lib && i < MLUA_INTRINSIC_COUNT; i++) {
+    if (StrLen(MLuaIntrinsics[i].Name) == len &&
+        MemCmp(MLuaIntrinsics[i].Name, name, len) == 0 &&
+        StrCmp(MLuaIntrinsics[i].Lib, lib) == 0) {
+      fs->BuiltinIntr = i; /* first entry of the family */
+      break;
+    }
+  }
+}
+
+/* A global read the sealed environment binds at compile time: TRUE when
+ * handled (a constant load, or a library awaiting its `.field`) */
+static Bool BindSealedGlobal(MLuaParser *p, const char *name, Size len) {
+  MLuaValue v = SealedGet(p, p->L->SealedNames, name, len);
+  if (SealedLibTable(v) && Check(p, TK_DOT)) {
+    p->PendingLib = v; /* ParseSuffixForAssign resolves the field */
+    p->PendingLibName = name;
+    p->PendingLibLen = len;
+    return TRUE;
+  }
+  if (SealedConstant(v)) {
+    EmitSealedConstant(p, v, NULL, name, len);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* The family's entry taking argc arguments, or 0xFF */
+static U8 IntrinsicFor(U8 family, int argc) {
+  U8 i;
+  for (i = family; i < MLUA_INTRINSIC_COUNT; i++) {
+    if (StrCmp(MLuaIntrinsics[i].Name, MLuaIntrinsics[family].Name) != 0 ||
+        StrCmp(MLuaIntrinsics[i].Lib, MLuaIntrinsics[family].Lib) != 0) {
+      break;
+    }
+    if (MLuaIntrinsics[i].Arity == argc) {
+      return i;
+    }
+  }
+  return 0xFF;
+}
+
 /*
  * Emit the read of a named variable using full lexical resolution.
+ * bindSealed: a sealed global may load as a constant (expression reads
+ * only -- not the base of `function t.f` or of an assignment target).
  */
-static void EmitGetVar(MLuaParser *p, const char *name, Size len) {
+static void EmitGetVar(MLuaParser *p, const char *name, Size len,
+                       Bool bindSealed) {
   MLuaFuncState *fs = p->FS;
   int idx;
 
@@ -905,8 +1073,13 @@ static void EmitGetVar(MLuaParser *p, const char *name, Size len) {
     MLuaEmitOpB(fs, OP_GETUPVAL, (U8)idx);
     break;
   default: {
-    int k = MLuaAddStringK(fs, name, len);
-    MLuaEmitOpB(fs, OP_GETGLOBAL_K, (U8)k);
+    int k;
+    if (bindSealed && !IsNil(p->L->SealedNames) &&
+        BindSealedGlobal(p, name, len)) {
+      break;
+    }
+    k = MLuaAddStringK(fs, name, len);
+    EmitKOp(p, OP_GETGLOBAL_K, k);
     break;
   }
   }
@@ -968,12 +1141,7 @@ static void EmitIntLiteral(MLuaParser *p, I32 v) {
   if (v >= -128 && v <= 127) {
     MLuaEmitOpB(fs, OP_LOADINT, (U8)(I8)v);
   } else {
-    int k = MLuaAddConstant(fs, MLuaMakeInt(p->L, v));
-    if (k < 0 || k > 255) {
-      Error(p, "too many constants in function");
-      return;
-    }
-    MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+    EmitKOp(p, OP_LOADK, MLuaAddConstant(fs, MLuaMakeInt(p->L, v)));
   }
 }
 
@@ -1147,14 +1315,13 @@ static void ParsePrefix(MLuaParser *p) {
       if (intNum >= -128 && intNum <= 127) {
         MLuaEmitOpB(fs, OP_LOADINT, (U8)(I8)intNum);
       } else {
-        int k = MLuaAddConstant(fs, MLuaMakeInt(p->L, intNum));
-        MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+        EmitKOp(p, OP_LOADK, MLuaAddConstant(fs, MLuaMakeInt(p->L, intNum)));
       }
     } else {
       /* Float literal (or integer too large for I32): float constant */
       int k = MLuaAddConstant(fs, isFloat ? MLuaMakeFloat(p->L, num)
                                           : MLuaMakeNumber(p->L, num));
-      MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+      EmitKOp(p, OP_LOADK, k);
     }
     StackPush(p, 1);
     break;
@@ -1164,7 +1331,7 @@ static void ParsePrefix(MLuaParser *p) {
     int k = MLuaAddStringK(fs, p->Lex.Token.Value.String.Data,
                            p->Lex.Token.Value.String.Length);
     Advance(p);
-    MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+    EmitKOp(p, OP_LOADK, k);
     StackPush(p, 1);
     break;
   }
@@ -1174,7 +1341,7 @@ static void ParsePrefix(MLuaParser *p) {
     Size len = p->Lex.Token.Value.String.Length;
     Advance(p);
 
-    EmitGetVar(p, name, len);
+    EmitGetVar(p, name, len, TRUE);
     StackPush(p, 1);
     break;
   }
@@ -1215,7 +1382,7 @@ static void ParsePrefix(MLuaParser *p) {
           Advance(p); /* = */
           ParseExpr(p);
           AdjustTo1(p);
-          MLuaEmitOpB(fs, OP_SETFIELD_K, (U8)(U16)k);
+          EmitKOp(p, OP_SETFIELD_K, k);
           StackPop(p, 1);
         } else {
           /* Array element. The FINAL element expands all its call/vararg
@@ -1231,7 +1398,7 @@ static void ParsePrefix(MLuaParser *p) {
             MLuaEmitOp(fs, OP_APPENDM);
           } else {
             if (multret) {
-              MLuaEmitOpB(fs, OP_ADJUST, 1);
+              EmitAdjust(p, 1);
             }
             MLuaEmitOp(fs, OP_APPEND);
           }
@@ -1290,7 +1457,7 @@ static void ParsePrefix(MLuaParser *p) {
     /* Varargs expression: ... */
     /* Only valid in vararg functions */
     if (!fs->Proto->IsVararg) {
-      Error(p, "'...' used outside vararg function");
+      Error(p, MLUA_E(21, "'...' used outside vararg function"));
     }
     Advance(p);
     /* Push ALL varargs; treated like a call's results so the surrounding
@@ -1301,7 +1468,7 @@ static void ParsePrefix(MLuaParser *p) {
   }
 
   default:
-    Error(p, "unexpected token in expression");
+    Error(p, MLUA_E(22, "unexpected token in expression"));
     /* CONSUME the offending token so the parser always makes progress
      * (otherwise an unexpected token loops the statement parser forever),
      * and push nil as a placeholder value. */
@@ -1318,7 +1485,7 @@ static void ParsePrefix(MLuaParser *p) {
  */
 typedef struct {
   int accessType;    /* 0=none, 1=table[key], 2=table.field */
-  U16 fieldConstIdx; /* For field access, the constant index */
+  int fieldConstIdx; /* For field access, the constant index */
 } AccessInfo;
 
 /*
@@ -1413,7 +1580,7 @@ static void EmitPendingGet(MLuaParser *p, AccessInfo *info) {
     }
     StackPop(p, 1);
   } else if (info->accessType == 2) {
-    MLuaEmitOpB(fs, OP_GETFIELD_K, (U8)info->fieldConstIdx);
+    EmitKOp(p, OP_GETFIELD_K, info->fieldConstIdx);
   }
   info->accessType = 0;
 }
@@ -1421,6 +1588,45 @@ static void EmitPendingGet(MLuaParser *p, AccessInfo *info) {
 static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
   MLuaFuncState *fs = p->FS;
   AccessInfo info = {0, 0};
+  Bool statPrefix = p->StatPrefix;
+
+  p->StatPrefix = FALSE;
+  if (!IsNil(p->PendingLib)) {
+    /* A sealed library name, its `.` the current token: bind the field
+     * at compile time, unless the statement stores into it (that raises
+     * at run time, like any write to a sealed library) */
+    MLuaValue lib = p->PendingLib;
+    const char *libName = p->PendingLibName;
+    Size libLen = p->PendingLibLen;
+    const char *fname;
+    Size flen;
+    MLuaValue v;
+    p->PendingLib = MLUA_NIL;
+    Advance(p); /* '.' */
+    if (!Check(p, TK_NAME)) {
+      Error(p, MLUA_E(23, "expected field name"));
+      return info;
+    }
+    fname = p->Lex.Token.Value.String.Data;
+    flen = p->Lex.Token.Value.String.Length;
+    Advance(p);
+    v = SealedGet(p, lib, fname, flen);
+    if (SealedConstant(v) &&
+        !(statPrefix && (Check(p, TK_ASSIGN) || Check(p, TK_COMMA)))) {
+      char libz[16];
+      const char *libArg = NULL;
+      if (libLen < sizeof(libz)) { /* intrinsic families match by name */
+        MemCpy(libz, libName, libLen);
+        libz[libLen] = '\0';
+        libArg = libz;
+      }
+      EmitSealedConstant(p, v, libArg, fname, flen);
+    } else {
+      EmitKOp(p, OP_GETGLOBAL_K, MLuaAddStringK(fs, libName, libLen));
+      info.fieldConstIdx = MLuaAddStringK(fs, fname, flen);
+      info.accessType = 2; /* field access */
+    }
+  }
 
   for (;;) {
     switch (p->Lex.Token.Type) {
@@ -1430,11 +1636,11 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
 
       Advance(p);
       if (!Check(p, TK_NAME)) {
-        Error(p, "expected field name");
+        Error(p, MLUA_E(23, "expected field name"));
         info.accessType = 0;
         return info;
       }
-      info.fieldConstIdx = (U16)MLuaAddStringK(
+      info.fieldConstIdx = MLuaAddStringK(
           fs, p->Lex.Token.Value.String.Data, p->Lex.Token.Value.String.Length);
       Advance(p);
       info.accessType = 2; /* field access */
@@ -1459,6 +1665,11 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
       EmitPendingGet(p, &info);
 
       int argCount = 0;
+      /* a call of a just-loaded sealed library function */
+      U8 family = (info.accessType == 0 && fs->BuiltinEnd != 0 &&
+                   fs->BuiltinEnd == MLuaCodePos(fs))
+                      ? fs->BuiltinIntr
+                      : 0xFF;
       Advance(p);
       while (!Check(p, TK_RPAREN) && !Check(p, TK_EOF)) {
         ParseExpr(p);
@@ -1474,6 +1685,13 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
         EmitCallOp(p, OP_CALLM, (U8)(argCount - 1));
       } else {
         EmitCallOp(p, OP_CALL, (U8)argCount);
+        if (family != 0xFF) {
+          U8 id = IntrinsicFor(family, argCount);
+          if (id != 0xFF) { /* lowered by EmitAdjust(1), if it comes */
+            fs->IntrId = id;
+            fs->IntrCallEnd = fs->LastCallEnd;
+          }
+        }
       }
       StackPop(p, argCount);
       break;
@@ -1486,7 +1704,7 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
       int k = MLuaAddStringK(fs, p->Lex.Token.Value.String.Data,
                              p->Lex.Token.Value.String.Length);
       Advance(p);
-      MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+      EmitKOp(p, OP_LOADK, k);
       StackPush(p, 1);
       EmitCallOp(p, OP_CALL, 1);
       StackPop(p, 1);
@@ -1513,7 +1731,7 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
 
       Advance(p);
       if (!Check(p, TK_NAME)) {
-        Error(p, "expected method name after ':'");
+        Error(p, MLUA_E(24, "expected method name after ':'"));
         return info;
       }
       methodK = MLuaAddStringK(fs, p->Lex.Token.Value.String.Data,
@@ -1521,7 +1739,7 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
       Advance(p);
 
       /* [t] -> [func, t]: fused receiver setup */
-      MLuaEmitOpB(fs, OP_SELF_K, (U8)methodK);
+      EmitKOp(p, OP_SELF_K, methodK);
       StackPush(p, 1);
 
       /* Arguments: (expr list), "string" or {table} */
@@ -1540,14 +1758,14 @@ static AccessInfo ParseSuffixForAssign(MLuaParser *p) {
         int k = MLuaAddStringK(fs, p->Lex.Token.Value.String.Data,
                                p->Lex.Token.Value.String.Length);
         Advance(p);
-        MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+        EmitKOp(p, OP_LOADK, k);
         StackPush(p, 1);
         argCount++;
       } else if (Check(p, TK_LBRACE)) {
         ParsePrefix(p);
         argCount++;
       } else {
-        Error(p, "expected arguments after method name");
+        Error(p, MLUA_E(25, "expected arguments after method name"));
         return info;
       }
 
@@ -1691,7 +1909,7 @@ static void ParseLocal(MLuaParser *p) {
     int protoIdx;
     Advance(p);
     if (!Check(p, TK_NAME)) {
-      Error(p, "expected function name");
+      Error(p, MLUA_E(26, "expected function name"));
       return;
     }
     AddLocal(p, p->Lex.Token.Value.String.Data,
@@ -1711,7 +1929,7 @@ static void ParseLocal(MLuaParser *p) {
   /* local name [, name]* */
   do {
     if (!Check(p, TK_NAME)) {
-      Error(p, "expected variable name");
+      Error(p, MLUA_E(27, "expected variable name"));
       return;
     }
     AddLocal(p, p->Lex.Token.Value.String.Data,
@@ -1743,7 +1961,7 @@ static void ParseLocal(MLuaParser *p) {
       if (multret) {
         /* The final call provides its 1 counted slot plus the missing
          * values: pin it to exactly that many */
-        MLuaEmitOpB(fs, OP_ADJUST, (U8)(missing + 1));
+        EmitAdjust(p, (U8)(missing + 1));
         StackPush(p, missing);
       } else {
         for (i = 0; i < missing; i++) {
@@ -1755,7 +1973,7 @@ static void ParseLocal(MLuaParser *p) {
     } else {
       /* More expressions than variables: evaluate and discard extras */
       if (multret) {
-        MLuaEmitOpB(fs, OP_ADJUST, 1);
+        EmitAdjust(p, 1);
       }
       MLuaEmitOpB(fs, OP_POP, (U8)(exprCount - varCount));
       StackPop(p, exprCount - varCount);
@@ -1789,7 +2007,7 @@ static void ParseAssignment(MLuaParser *p, const char *name, Size len) {
     break;
   default: {
     int k = MLuaAddStringK(fs, name, len);
-    MLuaEmitOpB(fs, OP_SETGLOBAL_K, (U8)k);
+    EmitKOp(p, OP_SETGLOBAL_K, k);
     break;
   }
   }
@@ -1960,7 +2178,7 @@ static void ParseFor(MLuaParser *p) {
   Advance(p); /* Skip 'for' */
 
   if (!Check(p, TK_NAME)) {
-    Error(p, "expected variable name");
+    Error(p, MLUA_E(27, "expected variable name"));
     return;
   }
 
@@ -2031,9 +2249,11 @@ static void ParseFor(MLuaParser *p) {
     int exitK = MLuaAddConstantRaw(fs, MakeInt(0));
     int bodyK = MLuaAddConstantRaw(fs, MakeInt(0));
     if (exitK < 0 || bodyK < 0 || exitK > 255 || bodyK > 255) {
-      Error(p, "too many constants in function");
+      Error(p, MLUA_E(14, "too many constants in function"));
       return;
     }
+    MLuaMarkPosConstant(fs, exitK);
+    MLuaMarkPosConstant(fs, bodyK);
 
     MLuaEmitOpB(fs, OP_LOADK, (U8)exitK);
     StackPush(p, 1);
@@ -2117,7 +2337,7 @@ static void ParseFor(MLuaParser *p) {
     /* Collect additional variable names */
     while (Match(p, TK_COMMA)) {
       if (!Check(p, TK_NAME)) {
-        Error(p, "expected variable name");
+        Error(p, MLUA_E(27, "expected variable name"));
         return;
       }
       /* Capture name BEFORE Advance() consumes the token */
@@ -2130,7 +2350,7 @@ static void ParseFor(MLuaParser *p) {
     }
 
     if (varCount > 16) {
-      Error(p, "too many loop variables (max 16)");
+      Error(p, MLUA_E(28, "too many loop variables (max 16)"));
       return;
     }
 
@@ -2235,9 +2455,10 @@ static void ParseFor(MLuaParser *p) {
      * beyond 127 work. */
     int bodyK = MLuaAddConstantRaw(fs, MakeInt(0));
     if (bodyK < 0 || bodyK > 255) {
-      Error(p, "too many constants in function");
+      Error(p, MLUA_E(14, "too many constants in function"));
       return;
     }
+    MLuaMarkPosConstant(fs, bodyK);
     MLuaEmitOpB(fs, OP_LOADK, (U8)bodyK);
     StackPush(p, 1);
     MLuaEmitOpB(fs, OP_SETLOCAL, (U8)bodyTargetSlot);
@@ -2307,7 +2528,7 @@ static void ParseFor(MLuaParser *p) {
     fs->NumLocals -= (5 + varCount); /* f, s, v, body_target, nvars + vars */
     fs->LocalsSize -= (5 + varCount);
   } else {
-    Error(p, "expected '=' or 'in' after for variable");
+    Error(p, MLUA_E(29, "expected '=' or 'in' after for variable"));
   }
 }
 
@@ -2329,7 +2550,7 @@ static void ParseFunction(MLuaParser *p) {
   Advance(p); /* Skip 'function' */
 
   if (!Check(p, TK_NAME)) {
-    Error(p, "expected function name");
+    Error(p, MLUA_E(26, "expected function name"));
     return;
   }
 
@@ -2346,7 +2567,7 @@ static void ParseFunction(MLuaParser *p) {
     }
     Advance(p);
     if (!Check(p, TK_NAME)) {
-      Error(p, "expected field name");
+      Error(p, MLUA_E(23, "expected field name"));
       return;
     }
     /* The new name becomes the field, previous becomes table part */
@@ -2370,7 +2591,7 @@ static void ParseFunction(MLuaParser *p) {
     fieldK = MLuaAddStringK(fs, fieldName, fieldNameLen);
 
     /* Base table may be a local, an upvalue, or a global */
-    EmitGetVar(p, baseName, baseNameLen);
+    EmitGetVar(p, baseName, baseNameLen, FALSE);
     StackPush(p, 1);
 
     /* Emit OP_CLOSURE */
@@ -2379,7 +2600,7 @@ static void ParseFunction(MLuaParser *p) {
 
     /* Set field: Stack has [table, closure]. SETTABLE leaves the table
      * (constructors rely on that), so drop it explicitly. */
-    MLuaEmitOpB(fs, OP_LOADK, (U8)(U16)fieldK);
+    EmitKOp(p, OP_LOADK, fieldK);
     StackPush(p, 1);
     MLuaEmitOp(fs, OP_SWAP);
     MLuaEmitOp(fs, OP_SETTABLE_POP);
@@ -2393,7 +2614,7 @@ static void ParseFunction(MLuaParser *p) {
     StackPush(p, 1);
 
     /* Assign closure to global */
-    MLuaEmitOpB(fs, OP_SETGLOBAL_K, (U8)baseK);
+    EmitKOp(p, OP_SETGLOBAL_K, baseK);
     StackPop(p, 1);
   }
 }
@@ -2421,7 +2642,7 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
   fs.PrevInstrPos = (Size)-1;
 
   if (!fs.Proto) {
-    Error(p, "out of memory for function");
+    Error(p, MLUA_E(30, "out of memory for function"));
     return -1;
   }
 
@@ -2457,7 +2678,7 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
       Advance(p);
       break;
     } else {
-      Error(p, "expected parameter name");
+      Error(p, MLUA_E(31, "expected parameter name"));
       break;
     }
     if (!Match(p, TK_COMMA)) {
@@ -2474,12 +2695,12 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
   MLuaEmitOpB(&fs, OP_RET, 0);
 
   if (fs.CodeOverflow) {
-    Error(p, "function too large");
+    Error(p, MLUA_E(32, "function too large"));
     p->FS = outerFS;
     return -1;
   }
   if (fs.MaxStack > 255) {
-    Error(p, "expression too complex");
+    Error(p, MLUA_E(33, "expression too complex"));
     p->FS = outerFS;
     return -1;
   }
@@ -2487,6 +2708,7 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
   proto->NumLocals =
       fs.MaxLocals; /* Reserve the PEAK slot count (loops release slots) */
   OptimizeLastLocalUses(&fs);
+  MLuaRelaxCode(&fs);
 
   /* A short-jump overflow anywhere triggers the long-jump re-parse of the
    * whole chunk: bubble the flag to the top-level FuncState. */
@@ -2499,13 +2721,13 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
     Size i;
     Size bytes;
     if (!MLuaSizeMul(fs.UpvalsSize, sizeof(MLuaUpvalDesc), &bytes)) {
-      Error(p, "too many upvalues");
+      Error(p, MLUA_E(19, "too many upvalues"));
       p->FS = outerFS;
       return -1;
     }
     proto->Upvalues = (MLuaUpvalDesc *)MLuaAlloc(p->L, bytes);
     if (!proto->Upvalues) {
-      Error(p, "out of memory");
+      Error(p, MLUA_E(4, "out of memory"));
       p->FS = outerFS;
       return -1;
     }
@@ -2516,9 +2738,13 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
     proto->UpvaluesSize = fs.UpvalsSize;
   }
 
+  /* The function is complete: fold its parts into one heap object */
+  proto = MLuaPackProto(p->L, proto);
+  fs.Proto = proto;
+
   /* Add proto to parent's nested protos */
   if (outerFS->Proto->ProtosSize >= 255) {
-    Error(p, "too many nested functions");
+    Error(p, MLUA_E(34, "too many nested functions"));
     p->FS = outerFS;
     return -1;
   }
@@ -2530,13 +2756,13 @@ static int ParseFuncBody(MLuaParser *p, Bool isMethod) {
     MLuaProto **newProtos;
     if (!MLuaSizeAdd(outerFS->Proto->ProtosSize, 1, &newSize) ||
         !MLuaSizeMul(newSize, sizeof(MLuaProto *), &bytes)) {
-      Error(p, "too many nested functions");
+      Error(p, MLUA_E(34, "too many nested functions"));
       p->FS = outerFS;
       return -1;
     }
     newProtos = (MLuaProto **)MLuaAlloc(p->L, bytes);
     if (!newProtos) {
-      Error(p, "out of memory");
+      Error(p, MLUA_E(4, "out of memory"));
       p->FS = outerFS;
       return -1;
     }
@@ -2599,7 +2825,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
   if (firstInfo.accessType == 1) {
     targets[n++].Kind = T_INDEX; /* [t, k] already on the stack */
   } else if (firstInfo.accessType == 2) {
-    MLuaEmitOpB(fs, OP_LOADK, (U8)firstInfo.fieldConstIdx); /* t -> [t, k] */
+    EmitKOp(p, OP_LOADK, firstInfo.fieldConstIdx); /* t -> [t, k] */
     StackPush(p, 1);
     targets[n++].Kind = T_INDEX;
   } else if (firstName) {
@@ -2623,7 +2849,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
     }
     n++;
   } else {
-    Error(p, "invalid assignment target");
+    Error(p, MLUA_E(35, "invalid assignment target"));
     return;
   }
 
@@ -2633,11 +2859,11 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
     Size tlen;
 
     if (n >= MAX_ASSIGN_TARGETS) {
-      Error(p, "too many assignment targets (max 8)");
+      Error(p, MLUA_E(36, "too many assignment targets (max 8)"));
       return;
     }
     if (!Check(p, TK_NAME)) {
-      Error(p, "expected assignment target");
+      Error(p, MLUA_E(37, "expected assignment target"));
       return;
     }
     tname = p->Lex.Token.Value.String.Data;
@@ -2646,13 +2872,13 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
 
     if (Check(p, TK_DOT) || Check(p, TK_LBRACKET)) {
       /* Indexed target: evaluate the access chain, leaving [t, k] */
-      EmitGetVar(p, tname, tlen);
+      EmitGetVar(p, tname, tlen, FALSE);
       StackPush(p, 1);
       for (;;) {
         if (Match(p, TK_DOT)) {
           int k;
           if (!Check(p, TK_NAME)) {
-            Error(p, "expected field name");
+            Error(p, MLUA_E(23, "expected field name"));
             return;
           }
           k = MLuaAddStringK(fs, p->Lex.Token.Value.String.Data,
@@ -2660,9 +2886,9 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
           Advance(p);
           if (Check(p, TK_DOT) || Check(p, TK_LBRACKET)) {
             /* Intermediate access */
-            MLuaEmitOpB(fs, OP_GETFIELD_K, (U8)k);
+            EmitKOp(p, OP_GETFIELD_K, k);
           } else {
-            MLuaEmitOpB(fs, OP_LOADK, (U8)k);
+            EmitKOp(p, OP_LOADK, k);
             StackPush(p, 1);
             break; /* Final: [t, k] stays */
           }
@@ -2677,7 +2903,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
             break; /* Final: [t, k] stays */
           }
         } else {
-          Error(p, "expected assignment target");
+          Error(p, MLUA_E(37, "expected assignment target"));
           return;
         }
       }
@@ -2718,7 +2944,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
     if (values <= n) {
       int missing = n - values;
       if (multret) {
-        MLuaEmitOpB(fs, OP_ADJUST, (U8)(missing + 1));
+        EmitAdjust(p, (U8)(missing + 1));
         StackPush(p, missing);
       } else {
         for (i = 0; i < missing; i++) {
@@ -2728,7 +2954,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
       }
     } else {
       if (multret) {
-        MLuaEmitOpB(fs, OP_ADJUST, 1);
+        EmitAdjust(p, 1);
       }
       MLuaEmitOpB(fs, OP_POP, (U8)(values - n));
       StackPop(p, values - n);
@@ -2756,7 +2982,7 @@ static void ParseMultiAssign(MLuaParser *p, AccessInfo firstInfo,
       MLuaEmitOpB(fs, OP_SETUPVAL, targets[i].Idx);
       break;
     case T_GLOBAL:
-      MLuaEmitOpB(fs, OP_SETGLOBAL_K, (U8)targets[i].NameK);
+      EmitKOp(p, OP_SETGLOBAL_K, targets[i].NameK);
       break;
     case T_INDEX:
       /* Stack: [..., t, k, v]; SETTABLE_POP also drops t */
@@ -2781,6 +3007,7 @@ static void ParseExprStat(MLuaParser *p) {
   if (Check(p, TK_NAME)) {
     name = p->Lex.Token.Value.String.Data;
     nameLen = p->Lex.Token.Value.String.Length;
+    p->StatPrefix = TRUE; /* read by the suffix parse just below */
   }
 
   /* Parse primary expression (name, literal, etc) */
@@ -2843,7 +3070,7 @@ static void ParseExprStat(MLuaParser *p) {
       Advance(p);
       ParseExpr(p);
       AdjustTo1(p);
-      MLuaEmitOpB(fs, OP_SETFIELD_K_POP, (U8)accessInfo.fieldConstIdx);
+      EmitKOp(p, OP_SETFIELD_K_POP, accessInfo.fieldConstIdx);
       StackPop(p, 2); /* Pop t, v */
     } else if (name) {
       /* Simple name = value. The prefix parse already emitted a READ of
@@ -2857,7 +3084,8 @@ static void ParseExprStat(MLuaParser *p) {
       if (last != (Size)-1 && proto->CodeSize == last + 2 &&
           (proto->Code[last] == OP_GETLOCAL ||
            proto->Code[last] == OP_GETUPVAL ||
-           proto->Code[last] == OP_GETGLOBAL_K)) {
+           proto->Code[last] == OP_GETGLOBAL_K ||
+           proto->Code[last] == OP_LOADK /* a sealed global's value */)) {
         proto->CodeSize = last;
         fs->LastInstrPos = (Size)-1;
         fs->PrevInstrPos = (Size)-1;
@@ -2867,7 +3095,7 @@ static void ParseExprStat(MLuaParser *p) {
       StackPop(p, 1);
       ParseAssignment(p, name, nameLen);
     } else {
-      Error(p, "invalid assignment target");
+      Error(p, MLUA_E(35, "invalid assignment target"));
       MLuaEmitOpB(fs, OP_POP, 1);
       StackPop(p, 1);
     }
@@ -2973,6 +3201,7 @@ static MLuaProto *ParseOnce(MLuaState *L, const char *source, Size len,
   MLuaProto *proto;
 
   MemSet(&parser, 0, sizeof(MLuaParser));
+  parser.PendingLib = MLUA_NIL;
   MemSet(&fs, 0, sizeof(MLuaFuncState));
 
   parser.L = L;
@@ -2990,7 +3219,7 @@ static MLuaProto *ParseOnce(MLuaState *L, const char *source, Size len,
   fs.PrevInstrPos = (Size)-1;
 
   if (!fs.Proto) {
-    *outError = "out of memory";
+    *outError = MLUA_E(4, "out of memory");
     return NULL;
   }
 
@@ -3015,19 +3244,20 @@ static MLuaProto *ParseOnce(MLuaState *L, const char *source, Size len,
   }
 
   if (fs.CodeOverflow) {
-    *outError = "function too large";
+    *outError = MLUA_E(32, "function too large");
     return NULL;
   }
   if (fs.MaxStack > 255) {
-    *outError = "expression too complex";
+    *outError = MLUA_E(33, "expression too complex");
     return NULL;
   }
   proto->MaxStackSize = (U8)(fs.MaxStack > 2 ? fs.MaxStack : 2);
   proto->NumLocals =
       fs.MaxLocals; /* Reserve the PEAK slot count (loops release slots) */
   OptimizeLastLocalUses(&fs);
+  MLuaRelaxCode(&fs);
 
-  return proto;
+  return MLuaPackProto(L, proto);
 }
 
 MLuaProto *MLuaParse(MLuaState *L, const char *source, Size len,

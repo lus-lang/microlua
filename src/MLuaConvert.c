@@ -745,7 +745,7 @@ Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
   int argIdx = 0;
 
   if ((!fmt && fmtLen != 0) || nargs < 0 || (nargs > 0 && !args)) {
-    if (L) L->ErrorMsg = "invalid format input";
+    if (L) L->ErrorMsg = MLUA_E(1, "invalid format input");
     return (Size)-1;
   }
   if (!fmt) fmt = "";
@@ -819,7 +819,7 @@ Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
           MLuaValue v = args[argIdx++];
           I32 n;
           if (!FormatSignedValue(v, &n)) {
-            if (L) L->ErrorMsg = "number out of range";
+            if (L) L->ErrorMsg = MLUA_E(2, "number out of range");
             return (Size)-1;
           }
           pieceLen = MLuaIntToStr(n, tmp);
@@ -830,7 +830,7 @@ Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
           MLuaValue v = args[argIdx++];
           U32 n;
           if (!FormatUnsignedValue(v, &n)) {
-            if (L) L->ErrorMsg = "number out of range";
+            if (L) L->ErrorMsg = MLUA_E(2, "number out of range");
             return (Size)-1;
           }
           int base = spec == 'o' ? 8 : ((spec == 'x' || spec == 'X') ? 16 : 10);
@@ -849,7 +849,7 @@ Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
           MLuaValue v = args[argIdx++];
           I32 n;
           if (!FormatSignedValue(v, &n)) {
-            if (L) L->ErrorMsg = "number out of range";
+            if (L) L->ErrorMsg = MLUA_E(2, "number out of range");
             return (Size)-1;
           }
           tmp[0] = (char)n;
@@ -904,7 +904,7 @@ Size MLuaFormat(MLuaState *L, const char *fmt, Size fmtLen, MLuaValue *args,
     buf[end] = '\0';
   }
   if (out.Overflow) {
-    if (L) L->ErrorMsg = "format too large";
+    if (L) L->ErrorMsg = MLUA_E(3, "format too large");
     return (Size)-1;
   }
   return out.Len;

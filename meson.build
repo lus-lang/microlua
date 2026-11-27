@@ -76,7 +76,6 @@ microlua_sources = [
     'src/MLuaUndump.c',
     'src/MLuaFunc.c',
     'src/MLuaThread.c',
-    'src/MLuaVM.c',
     'src/MLuaConvert.c',
     'src/library/MLuaMathLib.c',
     'src/library/MLuaCoroLib.c',
@@ -102,9 +101,26 @@ else
                   ] + shared_c_args + size_c_args
 endif
 
+# The VM's dispatch loop is built without the machine outliner (-Oz enables
+# it on Apple clang/LLVM): it moves repeated instruction runs out of hot
+# handlers into shared OUTLINED_FUNCTIONs, so any edit anywhere in RunVM
+# reshuffled which handlers paid a call -- +-5-10% swings on unrelated
+# workloads. Without it the VM object is ~1.1 KB larger (arm64) and the
+# table-heavy workloads 10-19% faster. Only this file: elsewhere the
+# outliner is a plain size win.
+vm_c_args = lib_c_args
+if not debug_mode and cc.has_argument('-mno-outline')
+    vm_c_args += ['-mno-outline']
+endif
+microlua_vm = static_library('microlua_vm', 'src/MLuaVM.c',
+    include_directories: microlua_inc,
+    c_args: vm_c_args,
+)
+
 microlua_lib = static_library('microlua', microlua_sources,
     include_directories: microlua_inc,
     c_args: lib_c_args,
+    objects: microlua_vm.extract_all_objects(recursive: false),
     install: true
 )
 

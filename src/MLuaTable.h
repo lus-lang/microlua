@@ -22,24 +22,37 @@
  * If a key is not found in this table, the lookup continues in forward.
  */
 
-/* Hash table node */
+/* Hash table node. Empty = {nil,nil}; deleted = {key,nil}. After GC,
+ * an unreachable identity key becomes {nil,false}, keeping the probe chain
+ * occupied without retaining the key. Such nodes are never exposed to Lua. */
 typedef struct {
   MLuaValue Key;
   MLuaValue Value;
 } MLuaTableNode;
 
-#define MLUA_TABLE_INLINE_ARRAY_CAP 3
-#define MLUA_TABLE_INLINE_HASH_CAP 1
-#define MLUA_TABLE_NODE_COUNT_MASK 0x0FFFFFFFU
-#define MLUA_TABLE_ARRAY_KIND_SHIFT 28
+/*
+ * NodeState packs the hash part's bookkeeping into one word:
+ *   bits 0-23  node count (occupied slots, deleted entries included)
+ *   bits 24-28 log2(hash capacity) + 1, 0 = no hash part
+ *   bits 29-30 array-part kind (see below)
+ *   bit  31    GUARDED: writes are checked (MLuaSealLibraries): a sealed
+ *              library table refuses every write; the globals table
+ *              refuses writes to the names sealed with it
+ * A hash part never exceeds MLUA_GC_MAX_SPAN, i.e. 2^23 nodes on 64-bit
+ * targets, so the count field always fits.
+ */
+#define MLUA_TABLE_NODE_COUNT_MASK 0x00FFFFFFU
+#define MLUA_TABLE_NODE_LOG_SHIFT 24
+#define MLUA_TABLE_NODE_LOG_MASK ((U32)0x1F << MLUA_TABLE_NODE_LOG_SHIFT)
+#define MLUA_TABLE_MAX_NODE_LOG 23
+#define MLUA_TABLE_ARRAY_KIND_SHIFT 29
 /* (U32)3, not 3U: on targets whose unsigned int is narrower than 32 bits
- * (e.g. 24-bit int), shifting the plain literal by 28 is undefined. */
+ * (e.g. 24-bit int), shifting the plain literal by 29 is undefined. */
 #define MLUA_TABLE_ARRAY_KIND_MASK ((U32)3 << MLUA_TABLE_ARRAY_KIND_SHIFT)
-#define MLUA_TABLE_ARRAY_INLINE 0x40000000U
-#define MLUA_TABLE_HASH_INLINE 0x80000000U
+#define MLUA_TABLE_GUARDED ((U32)1 << 31)
 
 /*
- * Array-part representation kind (NodeState bits 28-29).
+ * Array-part representation kind.
  * ANY: generic MLuaValue slots; a fresh table that may still promote.
  * NUM: raw MLUA_FLOAT elements (32-bit tagging path only, behind
  *      MLUA_TABLE_NUM_ARRAYS); ArrayLen stays 0 so every generic fast path
@@ -50,33 +63,35 @@ typedef struct {
 #define MLUA_TABLE_ARRAY_NUM 1U
 #define MLUA_TABLE_ARRAY_LOCKED 2U
 
-/* Table header (follows GC header) */
+/*
+ * Table header (follows GC header): 32 bytes on 64-bit, 20 on 32-bit, so an
+ * empty table spans 40 / 32 bytes. Both parts live in owned RAW buffers
+ * (NULL when absent); their capacities are not stored but derived from the
+ * buffers' GC spans (array) or the packed log2 (hash). Every slot of an
+ * array buffer is initialized, and slots at or beyond ArrayLen are always
+ * nil: the collector scans and trims arrays by ArrayLen alone.
+ */
 typedef struct {
-  MLuaValue Forward;      /* Forward table for failed lookups */
-  U32 ArraySize;          /* Current array capacity */
-  U32 ArrayLen;           /* Actual length (# operator) */
-  U32 NodeCapacity;       /* Number of hash slots */
-  U32 NodeState;          /* Node count plus MLUA_TABLE_*_INLINE flags */
-  MLuaValue InlineArray[MLUA_TABLE_INLINE_ARRAY_CAP];
-  MLuaTableNode InlineNodes[MLUA_TABLE_INLINE_HASH_CAP];
+  MLuaValue Forward;     /* Forward table for failed lookups */
+  MLuaValue *Array;      /* Array part (NUM kind: an MLuaTableNumArray) */
+  MLuaTableNode *Nodes;  /* Hash part, power-of-two slot count */
+  U32 ArrayLen;          /* Actual length (# operator) */
+  U32 NodeState;         /* Packed count / capacity / kind (see above) */
 } MLuaTableHeader;
 
 /* Get table header from GC header */
 #define MLUA_TABLEHEADER(gch) ((MLuaTableHeader *)MLUA_OBJDATA(gch))
 
 /* Get GC header back from a table header (inverse of MLUA_TABLEHEADER) */
+/* FALSE (with L->ErrorMsg) when tbl is GUARDED against writing key */
+Bool MLuaTableGuard(MLuaState *L, MLuaValue tbl, MLuaValue key);
+
 static inline MLuaGCHeader *MLuaTableGCHeader(MLuaTableHeader *th) {
   return (MLuaGCHeader *)((U8 *)th - sizeof(MLuaGCHeader));
 }
 
 /* Initial sizes */
 #define MLUA_TABLE_INITIAL_ARRAY_SIZE 4
-#define MLUA_TABLE_INITIAL_HASH_SIZE 4
-#define MLUA_TABLE_LOAD_FACTOR 75
-
-static inline Bool MLuaTableArrayIsInline(const MLuaTableHeader *th) {
-  return (th->NodeState & MLUA_TABLE_ARRAY_INLINE) != 0;
-}
 
 static inline U32 MLuaTableArrayKind(const MLuaTableHeader *th) {
   return (th->NodeState & MLUA_TABLE_ARRAY_KIND_MASK) >>
@@ -86,10 +101,6 @@ static inline U32 MLuaTableArrayKind(const MLuaTableHeader *th) {
 static inline void MLuaTableSetArrayKind(MLuaTableHeader *th, U32 kind) {
   th->NodeState = (th->NodeState & ~MLUA_TABLE_ARRAY_KIND_MASK) |
                   (kind << MLUA_TABLE_ARRAY_KIND_SHIFT);
-}
-
-static inline Bool MLuaTableHashIsInline(const MLuaTableHeader *th) {
-  return (th->NodeState & MLUA_TABLE_HASH_INLINE) != 0;
 }
 
 static inline Size MLuaTableNodeCount(const MLuaTableHeader *th) {
@@ -102,55 +113,51 @@ static inline void MLuaTableSetNodeCount(MLuaTableHeader *th, Size count) {
 }
 
 static inline void MLuaTableIncNodeCount(MLuaTableHeader *th) {
-  MLuaTableSetNodeCount(th, MLuaTableNodeCount(th) + 1);
+  th->NodeState++; /* count is the low field; never overflows its mask */
 }
 
-static inline void MLuaTableSetArrayInline(MLuaTableHeader *th, Bool enabled) {
-  if (enabled) {
-    th->NodeState |= MLUA_TABLE_ARRAY_INLINE;
-  } else {
-    th->NodeState &= ~MLUA_TABLE_ARRAY_INLINE;
-  }
+/* Hash capacity in slots (0 when there is no hash part) */
+static inline Size MLuaTableNodeCap(const MLuaTableHeader *th) {
+  U32 log = (th->NodeState & MLUA_TABLE_NODE_LOG_MASK) >>
+            MLUA_TABLE_NODE_LOG_SHIFT;
+  return log ? (Size)1 << (log - 1) : 0;
 }
 
-static inline void MLuaTableSetHashInline(MLuaTableHeader *th, Bool enabled) {
-  if (enabled) {
-    th->NodeState |= MLUA_TABLE_HASH_INLINE;
-  } else {
-    th->NodeState &= ~MLUA_TABLE_HASH_INLINE;
-  }
+/* Install a hash buffer of 2^log slots with a zero count */
+static inline void MLuaTableSetNodes(MLuaTableHeader *th, MLuaTableNode *nodes,
+                                     U32 log) {
+  th->Nodes = nodes;
+  th->NodeState =
+      (th->NodeState & (MLUA_TABLE_ARRAY_KIND_MASK | MLUA_TABLE_GUARDED)) |
+      ((log + 1) << MLUA_TABLE_NODE_LOG_SHIFT);
 }
 
 static inline MLuaValue *MLuaTableArrayData(MLuaTableHeader *th) {
-  return MLuaTableArrayIsInline(th) ? th->InlineArray
-                                    : (MLuaValue *)(UPtr)th->InlineArray[0];
+  return th->Array;
 }
 
 static inline const MLuaValue *MLuaTableArrayDataConst(const MLuaTableHeader *th) {
-  return MLuaTableArrayIsInline(th) ? th->InlineArray
-                                    : (const MLuaValue *)(UPtr)th->InlineArray[0];
+  return th->Array;
 }
 
 static inline MLuaTableNode *MLuaTableNodeData(MLuaTableHeader *th) {
-  return MLuaTableHashIsInline(th) ? th->InlineNodes
-                                   : (MLuaTableNode *)(UPtr)th->InlineNodes[0].Key;
+  return th->Nodes;
 }
 
 static inline const MLuaTableNode *
 MLuaTableNodeDataConst(const MLuaTableHeader *th) {
-  return MLuaTableHashIsInline(th)
-             ? th->InlineNodes
-             : (const MLuaTableNode *)(UPtr)th->InlineNodes[0].Key;
+  return th->Nodes;
 }
 
-static inline void MLuaTableSetArrayData(MLuaTableHeader *th,
-                                         MLuaValue *array) {
-  th->InlineArray[0] = (MLuaValue)(UPtr)array;
+/* Byte capacity of an owned part buffer (its span minus the header) */
+static inline Size MLuaTableBufferBytes(const void *buf) {
+  return buf ? MLUA_OBJSPAN(MLUA_OBJHEADER(buf)) - sizeof(MLuaGCHeader) : 0;
 }
 
-static inline void MLuaTableSetNodeData(MLuaTableHeader *th,
-                                        MLuaTableNode *nodes) {
-  th->InlineNodes[0].Key = (MLuaValue)(UPtr)nodes;
+/* Generic array capacity in slots. Typed (NUM) arrays have their own
+ * element-sized capacity (see MLuaTable.c). */
+static inline Size MLuaTableArrayCap(const MLuaTableHeader *th) {
+  return MLuaTableBufferBytes(th->Array) / sizeof(MLuaValue);
 }
 
 /* ========================================================================== */

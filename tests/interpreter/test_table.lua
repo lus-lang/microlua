@@ -531,4 +531,73 @@ test.describe("sequential append fast path", function()
     end)
 end)
 
+test.describe("next continuation", function()
+    test.it("walks array then hash without visiting deleted entries", function()
+        local t = {10, 20, 30, name = 40, other = 50}
+        local k, v = next(t)
+        test.expect(k).toBe(1)
+        test.expect(v).toBe(10)
+        k, v = next(t, 2)
+        test.expect(k).toBe(3)
+        test.expect(v).toBe(30)
+        local sum = 0
+        while k do
+            sum = sum + v
+            k, v = next(t, k)
+        end
+        test.expect(sum).toBe(120)
+        test.expect(next(t, 999)).toBe(nil)
+        test.expect(next(t, "absent")).toBe(nil)
+    end)
+
+    test.it("continues from a deleted array interior and hash key", function()
+        local t = {1, 2, 3}
+        t[2] = nil
+        local k, v = next(t, 2)
+        test.expect(k).toBe(3)
+        test.expect(v).toBe(3)
+        local h = {a = 1, b = 2, c = 3, d = 4}
+        local count = 0
+        for key in pairs(h) do
+            h[key] = nil
+            count = count + 1
+        end
+        test.expect(count).toBe(4)
+        test.expect(next(h)).toBe(nil)
+    end)
+end)
+
+test.describe("string-keyed field fast paths", function()
+    test.it("deleted and absent fields still consult the forward chain", function()
+        local base = { x = "base", y = "base-y" }
+        local t = { x = 1, z = 3 }
+        table.forward(t, base)
+        test.expect(t.x).toBe(1)
+        t.x = nil                      -- dead node: must fall through
+        test.expect(t.x).toBe("base")
+        test.expect(t.y).toBe("base-y") -- absent key
+        t.x = 5                        -- resurrect in place
+        test.expect(t.x).toBe(5)
+        t.z = 30                       -- live overwrite
+        test.expect(t.z).toBe(30)
+        local n = 0
+        for _ in pairs(t) do n = n + 1 end
+        test.expect(n).toBe(2)
+    end)
+
+    test.it("overwrites survive collections and growth", function()
+        local o = { a = 1, b = 2, c = 3 }
+        for i = 1, 2000 do
+            o.a = o.a + 1
+            o["k" .. (i % 50)] = i     -- grows/rehashes the hash part
+            local junk = { i, tostring(i) }
+            o.b = o.b + #junk
+        end
+        test.expect(o.a).toBe(2001)
+        test.expect(o.b).toBe(4002)
+        test.expect(o.c).toBe(3)
+        test.expect(o.k0).toBe(2000)
+    end)
+end)
+
 assert(test.run())

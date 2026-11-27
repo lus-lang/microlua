@@ -1,0 +1,564 @@
+{
+  "baseline_commit": "7dfcc4d2b6a10accb2238d6ac7a6077407ce14f6",
+  "date": "2026-09-04",
+  "platform": "macOS arm64, Apple clang 21.0.0",
+  "build": "Meson release, core -Oz -ffreestanding -fno-builtin, default port",
+  "timing_runs": 15,
+  "timing": [
+    {
+      "workload": "fib",
+      "before_ms": 200.9977,
+      "after_ms": 201.6677,
+      "after_before": 1.0033
+    },
+    {
+      "workload": "listops",
+      "before_ms": 23.5034,
+      "after_ms": 23.4484,
+      "after_before": 0.9977
+    },
+    {
+      "workload": "loop",
+      "before_ms": 70.6273,
+      "after_ms": 70.406,
+      "after_before": 0.9969
+    },
+    {
+      "workload": "matrix",
+      "before_ms": 19.7057,
+      "after_ms": 19.3627,
+      "after_before": 0.9826
+    },
+    {
+      "workload": "sieve",
+      "before_ms": 22.4317,
+      "after_ms": 20.1892,
+      "after_before": 0.9
+    },
+    {
+      "workload": "sort",
+      "before_ms": 18.8599,
+      "after_ms": 18.5207,
+      "after_before": 0.982
+    },
+    {
+      "workload": "strbuild",
+      "before_ms": 7.6606,
+      "after_ms": 7.7155,
+      "after_before": 1.0072
+    },
+    {
+      "workload": "strjoin",
+      "before_ms": 15.7756,
+      "after_ms": 15.7906,
+      "after_before": 1.001
+    },
+    {
+      "workload": "strscan",
+      "before_ms": 8.4088,
+      "after_ms": 8.583,
+      "after_before": 1.0207
+    },
+    {
+      "workload": "tableconcat",
+      "before_ms": 5.5432,
+      "after_ms": 5.401,
+      "after_before": 0.9743
+    },
+    {
+      "workload": "compiler_churn",
+      "before_ms": 7.9872,
+      "after_ms": 7.8735,
+      "after_before": 0.9858
+    },
+    {
+      "workload": "pairs_array",
+      "before_ms": 51.908,
+      "after_ms": 4.1555,
+      "after_before": 0.0801
+    },
+    {
+      "workload": "pairs_hash",
+      "before_ms": 182.7413,
+      "after_ms": 4.7849,
+      "after_before": 0.0262
+    }
+  ],
+  "memory": [
+    {
+      "workload": "binarytrees",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 19648,
+        "execution_peak": 933976,
+        "retained": 13736,
+        "successful_limit": 27648
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 19312,
+        "execution_peak": 933640,
+        "retained": 13736,
+        "successful_limit": 26624
+      }
+    },
+    {
+      "workload": "closures",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18848,
+        "execution_peak": 70888,
+        "retained": 13736,
+        "successful_limit": 62464
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18624,
+        "execution_peak": 70664,
+        "retained": 13736,
+        "successful_limit": 62464
+      }
+    },
+    {
+      "workload": "globals_modules",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18856,
+        "execution_peak": 69152,
+        "retained": 44928,
+        "successful_limit": 54272
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18632,
+        "execution_peak": 68928,
+        "retained": 44816,
+        "successful_limit": 54272
+      }
+    },
+    {
+      "workload": "knucleotide",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 19736,
+        "execution_peak": 204968,
+        "retained": 15800,
+        "successful_limit": 24576
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 19400,
+        "execution_peak": 204632,
+        "retained": 15800,
+        "successful_limit": 24576
+      }
+    },
+    {
+      "workload": "local_lifetime_builder",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18160,
+        "execution_peak": 77992,
+        "retained": 13736,
+        "successful_limit": 61440
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18048,
+        "execution_peak": 53208,
+        "retained": 13736,
+        "successful_limit": 38912
+      }
+    },
+    {
+      "workload": "many_numbers",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 17784,
+        "execution_peak": 42296,
+        "retained": 13736,
+        "successful_limit": 34816
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 17672,
+        "execution_peak": 29816,
+        "retained": 13736,
+        "successful_limit": 28672
+      }
+    },
+    {
+      "workload": "many_short_strings",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18000,
+        "execution_peak": 42456,
+        "retained": 13736,
+        "successful_limit": 34816
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 17888,
+        "execution_peak": 29976,
+        "retained": 13736,
+        "successful_limit": 28672
+      }
+    },
+    {
+      "workload": "many_tables",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18192,
+        "execution_peak": 67280,
+        "retained": 17848,
+        "successful_limit": 59392
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18080,
+        "execution_peak": 67168,
+        "retained": 17848,
+        "successful_limit": 59392
+      }
+    },
+    {
+      "workload": "nested_tables",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18800,
+        "execution_peak": 129488,
+        "retained": 13736,
+        "successful_limit": 120832
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18464,
+        "execution_peak": 129152,
+        "retained": 13736,
+        "successful_limit": 120832
+      }
+    },
+    {
+      "workload": "parser_codegen",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18600,
+        "execution_peak": 24448,
+        "retained": 13736,
+        "successful_limit": 21504
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18264,
+        "execution_peak": 20992,
+        "retained": 13736,
+        "successful_limit": 20480
+      }
+    },
+    {
+      "workload": "retained_array_growth",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 17768,
+        "execution_peak": 425472,
+        "retained": 153840,
+        "successful_limit": 249856
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 17656,
+        "execution_peak": 157536,
+        "retained": 153840,
+        "successful_limit": 156672
+      }
+    },
+    {
+      "workload": "retained_dead_coroutines",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18528,
+        "execution_peak": 206688,
+        "retained": 198960,
+        "successful_limit": 201728
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18304,
+        "execution_peak": 206464,
+        "retained": 30000,
+        "successful_limit": 36864
+      }
+    },
+    {
+      "workload": "retained_deleted_keys",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18968,
+        "execution_peak": 159592,
+        "retained": 89968,
+        "successful_limit": 98304
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18632,
+        "execution_peak": 101656,
+        "retained": 17968,
+        "successful_limit": 98304
+      }
+    },
+    {
+      "workload": "retained_interleaved_growth",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18016,
+        "execution_peak": 366984,
+        "retained": 138464,
+        "successful_limit": 203776
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 17904,
+        "execution_peak": 366872,
+        "retained": 138464,
+        "successful_limit": 203776
+      }
+    },
+    {
+      "workload": "retained_prototypes",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18384,
+        "execution_peak": 70608,
+        "retained": 37520,
+        "successful_limit": 43008
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18272,
+        "execution_peak": 43616,
+        "retained": 23184,
+        "successful_limit": 28672
+      }
+    },
+    {
+      "workload": "revcomp",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 19952,
+        "execution_peak": 347752,
+        "retained": 13736,
+        "successful_limit": 78848
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 19616,
+        "execution_peak": 304296,
+        "retained": 13736,
+        "successful_limit": 51200
+      }
+    },
+    {
+      "workload": "spectralnorm",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 22888,
+        "execution_peak": 23384,
+        "retained": 13736,
+        "successful_limit": 25600
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 21992,
+        "execution_peak": 22488,
+        "retained": 13736,
+        "successful_limit": 24576
+      }
+    },
+    {
+      "workload": "temp_allocations",
+      "before": {
+        "initial": 16328,
+        "compile_peak": 18608,
+        "execution_peak": 724784,
+        "retained": 144824,
+        "successful_limit": 21504
+      },
+      "after": {
+        "initial": 16328,
+        "compile_peak": 18496,
+        "execution_peak": 724672,
+        "retained": 144824,
+        "successful_limit": 20480
+      }
+    }
+  ],
+  "image_sizes": {
+    "source_enabled": {
+      "exe": [
+        158936,
+        159192
+      ],
+      "archive": [
+        185112,
+        187496
+      ],
+      "text": [
+        86448,
+        87768
+      ],
+      "bss": [
+        16779428,
+        16779428
+      ]
+    },
+    "bytecode_only": {
+      "exe": [
+        124584,
+        124840
+      ],
+      "archive": [
+        144560,
+        146880
+      ],
+      "text": [
+        64436,
+        65692
+      ],
+      "bss": [
+        16779428,
+        16779428
+      ]
+    }
+  },
+  "array_scaling": [
+    {
+      "entries": 1000,
+      "median_ms": [
+        6.467208000000002,
+        3.111957999999998
+      ]
+    },
+    {
+      "entries": 2000,
+      "median_ms": [
+        16.013124999999988,
+        3.535417000000013
+      ]
+    },
+    {
+      "entries": 4000,
+      "median_ms": [
+        52.821334,
+        4.1963329999999965
+      ]
+    },
+    {
+      "entries": 8000,
+      "median_ms": [
+        194.829833,
+        5.370458000000022
+      ]
+    }
+  ],
+  "vector_timing": [
+    {
+      "workload": "temp_allocations",
+      "ms": [
+        6.5386669999999985,
+        6.396290999999998
+      ],
+      "ratio": 0.9782255312894814
+    },
+    {
+      "workload": "binarytrees",
+      "ms": [
+        6.799166999999939,
+        6.305749999999999
+      ],
+      "ratio": 0.9274297866194572
+    },
+    {
+      "workload": "closures",
+      "ms": [
+        2.8606669999999834,
+        2.6869580000000726
+      ],
+      "ratio": 0.939276749093861
+    },
+    {
+      "workload": "retained_deleted_keys",
+      "ms": [
+        2.4948750000000075,
+        2.470915999999934
+      ],
+      "ratio": 0.9903967132621582
+    }
+  ],
+  "rejected_compact_table": [
+    {
+      "workload": "many_tables",
+      "current": {
+        "after_load": 17704,
+        "after_execute": 67240,
+        "after_gc": 17848
+      },
+      "compact_table": {
+        "after_load": 17624,
+        "after_execute": 80456,
+        "after_gc": 17768
+      }
+    },
+    {
+      "workload": "nested_tables",
+      "current": {
+        "after_load": 18368,
+        "after_execute": 129456,
+        "after_gc": 13736
+      },
+      "compact_table": {
+        "after_load": 18288,
+        "after_execute": 174576,
+        "after_gc": 13656
+      }
+    },
+    {
+      "workload": "globals_modules",
+      "current": {
+        "after_load": 18512,
+        "after_execute": 69120,
+        "after_gc": 44896
+      },
+      "compact_table": {
+        "after_load": 18432,
+        "after_execute": 69008,
+        "after_gc": 44784
+      }
+    },
+    {
+      "workload": "retained_array_growth",
+      "current": {
+        "after_load": 17552,
+        "after_execute": 157616,
+        "after_gc": 153840
+      },
+      "compact_table": {
+        "after_load": 17472,
+        "after_execute": 157520,
+        "after_gc": 153744
+      }
+    },
+    {
+      "workload": "retained_dead_coroutines",
+      "current": {
+        "after_load": 18128,
+        "after_execute": 206656,
+        "after_gc": 30000
+      },
+      "compact_table": {
+        "after_load": 18048,
+        "after_execute": 207136,
+        "after_gc": 30160
+      }
+    }
+  ]
+}

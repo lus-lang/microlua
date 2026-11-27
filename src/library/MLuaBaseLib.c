@@ -45,7 +45,7 @@ static int BaseAssert(MLuaState *L) {
 static int BaseError(MLuaState *L) {
   MLuaValue msgv = MLuaGetStack(L, 1);
   const char *msg = MLuaStringData(msgv);
-  L->ErrorMsg = msg ? msg : "error";
+  L->ErrorMsg = msg ? msg : MLUA_E(62, "error");
   return -1; /* Error */
 }
 

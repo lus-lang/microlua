@@ -93,6 +93,30 @@ def main():
             f"{result.stderr!r}\n")
         failed += 1
 
+    # The same contract for table allocations. Regression guarded: a failed
+    # OP_NEWTABLE pushed a bare nil, the constructor's OP_APPEND ignored the
+    # failed store into it, and `keep[i] = nil` became a no-op -- an element
+    # silently vanished (surfacing later, if at all, as a bogus "hole"
+    # error). Failed global stores were dropped the same way.
+    for name, src in (
+        ("oom_constructor",
+         "local keep = {} "
+         "for i = 1, 4000 do keep[i] = {i, i} end "
+         "print('done', #keep)"),
+        ("oom_global_store",
+         "for i = 1, 8000 do load('g' .. i .. ' = ' .. i)() end "
+         "print('done', g8000)"),
+    ):
+        result = run_lua(mlua, src, 65536)
+        if result.returncode == 0:
+            sys.stderr.write(f"{name}: expected an error exit, got success "
+                             f"with stdout {result.stdout!r}\n")
+            failed += 1
+        elif "out of memory" not in result.stderr:
+            sys.stderr.write(f"{name}: expected 'out of memory' in stderr, "
+                             f"got {result.stderr!r}\n")
+            failed += 1
+
     return 1 if failed else 0
 
 

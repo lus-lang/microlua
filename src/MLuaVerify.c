@@ -5,6 +5,9 @@
  */
 
 #include "MLuaVerify.h"
+#include "MLuaVM.h"
+
+#if MLUA_ENABLE_VERIFIER
 
 #define V_NOT_INSTR ((U32)0xFFFFFFFFU)
 #define V_UNREACHED ((U32)0x03FFFFFEU)
@@ -44,6 +47,7 @@ static Bool VIsStart(const U32 *states, Size codeSize, Size pc) {
 
 static Bool VTargetNeedsFallthrough(MLuaOpCode op) {
   return op == OP_JMP_S || op == OP_LOOP_S || op == OP_CLOSURE_S ||
+         op == OP_LOADKX ||
          op == OP_NLOOP_PREP || op == OP_GLOOP_STEP;
 }
 
@@ -51,11 +55,11 @@ static Bool VPropagate(MLuaState *L, MLuaProto *p, U32 *states, Size target,
                        U32 state, Bool fallthrough) {
   U32 old;
   if (!VIsStart(states, p->CodeSize, target)) {
-    return VFail(L, "bytecode jump target is not an instruction");
+    return VFail(L, MLUA_E(116, "bytecode jump target is not an instruction"));
   }
   if (!fallthrough &&
       VTargetNeedsFallthrough((MLuaOpCode)p->Code[target])) {
-    return VFail(L, "bytecode jumps into a stack-carried instruction");
+    return VFail(L, MLUA_E(117, "bytecode jumps into a stack-carried instruction"));
   }
   old = states[target];
   if ((old & V_DATA_MASK) == V_UNREACHED) {
@@ -63,7 +67,7 @@ static Bool VPropagate(MLuaState *L, MLuaProto *p, U32 *states, Size target,
     return TRUE;
   }
   if ((old & V_DATA_MASK) != state) {
-    return VFail(L, "bytecode stack state differs at control-flow join");
+    return VFail(L, MLUA_E(118, "bytecode stack state differs at control-flow join"));
   }
   return TRUE;
 }
@@ -93,27 +97,49 @@ static Bool VConstantInt(MLuaProto *p, U8 index, I32 *out) {
   return TRUE;
 }
 
-static Bool VPreviousLoadInt(MLuaProto *p, const U32 *states, Size pc,
-                             I32 *out) {
-  if (pc < 2 || !VIsStart(states, p->CodeSize, pc - 2) ||
-      p->Code[pc - 2] != OP_LOADK) {
+/* The instruction ending exactly at pc (states marks instruction starts;
+ * 1-byte instructions are short forms or long 1-byte opcodes). Decoded to
+ * its long form; *start receives its position. */
+static Bool VPrevInstr(MLuaProto *p, const U32 *states, Size pc, Size *start,
+                       MLuaOpCode *op, U8 *b) {
+  Size size;
+  if (pc >= 1 && VIsStart(states, p->CodeSize, pc - 1) &&
+      MLuaOpSize((MLuaOpCode)p->Code[pc - 1]) == 1) {
+    *start = pc - 1;
+  } else if (pc >= 2 && VIsStart(states, p->CodeSize, pc - 2) &&
+             MLuaOpSize((MLuaOpCode)p->Code[pc - 2]) == 2) {
+    *start = pc - 2;
+  } else {
     return FALSE;
   }
-  return VConstantInt(p, p->Code[pc - 1], out);
+  *op = MLuaDecodeInstr(p->Code, *start, p->CodeSize, b, &size);
+  return size != 0;
+}
+
+/* The previous instruction is LOADK k (either form) with an int k */
+static Bool VPreviousLoadInt(MLuaProto *p, const U32 *states, Size pc,
+                             I32 *out) {
+  Size start;
+  MLuaOpCode op;
+  U8 b;
+  if (!VPrevInstr(p, states, pc, &start, &op, &b) || op != OP_LOADK) {
+    return FALSE;
+  }
+  return VConstantInt(p, b, out);
 }
 
 static Bool VStaticTarget(MLuaState *L, MLuaProto *p, const U32 *states,
                           Size origin, I32 offset, Size *out) {
   if (!VAddSignedTarget(origin, offset, p->CodeSize, out) ||
       !VIsStart(states, p->CodeSize, *out)) {
-    return VFail(L, "bytecode jump target is not an instruction");
+    return VFail(L, MLUA_E(116, "bytecode jump target is not an instruction"));
   }
   return TRUE;
 }
 
 static Bool VCheckLocalSpan(MLuaState *L, MLuaProto *p, U8 base, Size width) {
   if ((Size)base > p->NumLocals || width > p->NumLocals - (Size)base) {
-    return VFail(L, "bytecode local index out of range");
+    return VFail(L, MLUA_E(119, "bytecode local index out of range"));
   }
   return TRUE;
 }
@@ -123,28 +149,24 @@ static Bool VCheckOperands(MLuaState *L, MLuaProto *p, U32 *states) {
   Size stateBytes;
 
   if (p->CodeSize == 0) {
-    return VFail(L, "bytecode function has no instructions");
+    return VFail(L, MLUA_E(120, "bytecode function has no instructions"));
   }
   if (!MLuaSizeMul(p->CodeSize, sizeof(U32), &stateBytes)) {
-    return VFail(L, "bytecode verifier workspace too large");
+    return VFail(L, MLUA_E(121, "bytecode verifier workspace too large"));
   }
   MemSet(states, 0xFF, stateBytes);
 
   while (pc < p->CodeSize) {
-    MLuaOpCode op = (MLuaOpCode)p->Code[pc];
-    Size size = MLuaOpSize(op);
-    U8 b = 0;
+    U8 b;
+    Size size;
+    MLuaOpCode op = MLuaDecodeInstr(p->Code, pc, p->CodeSize, &b, &size);
 
-    if (size == 0 || size > 2) {
-      return VFail(L, "invalid bytecode opcode");
-    }
-    if (size > p->CodeSize - pc) {
-      return VFail(L, "truncated bytecode instruction");
+    if (size == 0) {
+      return MLuaOpSize((MLuaOpCode)p->Code[pc])
+                 ? VFail(L, MLUA_E(122, "truncated bytecode instruction"))
+                 : VFail(L, MLUA_E(123, "invalid bytecode opcode"));
     }
     states[pc] = V_UNREACHED;
-    if (size == 2) {
-      b = p->Code[pc + 1];
-    }
 
     switch (op) {
     case OP_CLEARLOCAL:
@@ -154,7 +176,7 @@ static Bool VCheckOperands(MLuaState *L, MLuaProto *p, U32 *states) {
     case OP_ADD_SET:
 #if !MLUA_VM_FUSED_LOCALS_OPS
       if (op == OP_ADD_SET) {
-        return VFail(L, "bytecode uses fused-locals opcodes this build omits");
+        return VFail(L, MLUA_E(124, "bytecode uses fused-locals opcodes this build omits"));
       }
 #endif
       if (!VCheckLocalSpan(L, p, b, 1)) {
@@ -163,12 +185,12 @@ static Bool VCheckOperands(MLuaState *L, MLuaProto *p, U32 *states) {
       break;
     case OP_CLOSE:
       if ((Size)b > p->NumLocals) {
-        return VFail(L, "bytecode local index out of range");
+        return VFail(L, MLUA_E(119, "bytecode local index out of range"));
       }
       break;
     case OP_GETLOCAL2:
 #if !MLUA_VM_FUSED_LOCALS_OPS
-      return VFail(L, "bytecode uses fused-locals opcodes this build omits");
+      return VFail(L, MLUA_E(124, "bytecode uses fused-locals opcodes this build omits"));
 #else
       if (!VCheckLocalSpan(L, p, b >> 4, 1) ||
           !VCheckLocalSpan(L, p, b & 0x0F, 1)) {
@@ -207,18 +229,30 @@ static Bool VCheckOperands(MLuaState *L, MLuaProto *p, U32 *states) {
     case OP_SETFIELD_K_POP:
     case OP_SELF_K:
       if ((Size)b >= p->ConstantsSize) {
-        return VFail(L, "bytecode constant index out of range");
+        return VFail(L, MLUA_E(125, "bytecode constant index out of range"));
       }
       break;
+    case OP_LOADKX: {
+      /* The high index byte comes from the LOADINT right before it */
+      Size start;
+      MLuaOpCode prev;
+      U8 hi;
+      if (!VPrevInstr(p, states, pc, &start, &prev, &hi) ||
+          prev != OP_LOADINT || (I8)hi < 1 ||
+          (Size)(I8)hi * 256 + b >= p->ConstantsSize) {
+        return VFail(L, MLUA_E(125, "bytecode constant index out of range"));
+      }
+      break;
+    }
     case OP_CLOSURE:
       if ((Size)b >= p->ProtosSize) {
-        return VFail(L, "bytecode proto index out of range");
+        return VFail(L, MLUA_E(126, "bytecode proto index out of range"));
       }
       break;
     case OP_GETUPVAL:
     case OP_SETUPVAL:
       if ((Size)b >= p->UpvaluesSize) {
-        return VFail(L, "bytecode upvalue index out of range");
+        return VFail(L, MLUA_E(127, "bytecode upvalue index out of range"));
       }
       break;
     default:
@@ -243,38 +277,52 @@ static Bool VApply(MLuaState *L, MLuaProto *p, U32 in, Size pop, Size push,
   }
   if (height < pop || !MLuaSizeAdd(height - pop, push, &next) ||
       next > p->MaxStackSize) {
-    return VFail(L, "bytecode evaluator stack out of range");
+    return VFail(L, MLUA_E(128, "bytecode evaluator stack out of range"));
   }
   *out = VFixed(next);
   return TRUE;
 }
 
+/* Walk back one instruction from *pc, requiring long-form opcode `want`;
+ * stores its operand and moves *pc to its start. */
+static Bool VExpectPrev(MLuaProto *p, const U32 *states, Size *pc,
+                        MLuaOpCode want, U8 *b) {
+  Size start;
+  MLuaOpCode op;
+  if (!VPrevInstr(p, states, *pc, &start, &op, b) || op != want) {
+    return FALSE;
+  }
+  *pc = start;
+  return TRUE;
+}
+
+/* The generic-for head the parser emits ahead of GLOOP_STEP (any mix of
+ * long and short encodings):
+ *   LOADINT nvars; SETLOCAL base+4; LOADK bodyK; SETLOCAL base+3;
+ *   GLOOP_CALL base; CALL 2; GLOOP_STEP base */
 static Bool VGLoopInfo(MLuaState *L, MLuaProto *p, const U32 *states,
                        Size stepPC, U8 base, Size *body, Size *nvars) {
-  Size head;
+  Size pc = stepPC;
+  U8 callArgs, headBase, slot3, kIndex, slot4, countByte;
   I32 bodyPC;
   I32 count;
-  if (stepPC < 12) {
-    return VFail(L, "invalid generic-loop bytecode shape");
+  if (!VExpectPrev(p, states, &pc, OP_CALL, &callArgs) || callArgs != 2 ||
+      !VExpectPrev(p, states, &pc, OP_GLOOP_CALL, &headBase) ||
+      headBase != base ||
+      !VExpectPrev(p, states, &pc, OP_SETLOCAL, &slot3) ||
+      slot3 != (U8)(base + 3) ||
+      !VExpectPrev(p, states, &pc, OP_LOADK, &kIndex) ||
+      !VExpectPrev(p, states, &pc, OP_SETLOCAL, &slot4) ||
+      slot4 != (U8)(base + 4) ||
+      !VExpectPrev(p, states, &pc, OP_LOADINT, &countByte)) {
+    return VFail(L, MLUA_E(129, "invalid generic-loop bytecode shape"));
   }
-  head = stepPC - 4;
-  if (!VIsStart(states, p->CodeSize, head) ||
-      p->Code[head] != OP_GLOOP_CALL || p->Code[head + 1] != base ||
-      p->Code[head + 2] != OP_CALL || p->Code[head + 3] != 2 ||
-      p->Code[head - 8] != OP_LOADINT ||
-      p->Code[head - 6] != OP_SETLOCAL ||
-      p->Code[head - 5] != (U8)(base + 4) ||
-      p->Code[head - 4] != OP_LOADK ||
-      p->Code[head - 2] != OP_SETLOCAL ||
-      p->Code[head - 1] != (U8)(base + 3)) {
-    return VFail(L, "invalid generic-loop bytecode shape");
-  }
-  count = (I8)p->Code[head - 7];
+  count = (I8)countByte;
   if (count <= 0 || count > 16 ||
       !VCheckLocalSpan(L, p, base, (Size)(5 + count)) ||
-      !VConstantInt(p, p->Code[head - 3], &bodyPC) || bodyPC < 0 ||
+      !VConstantInt(p, kIndex, &bodyPC) || bodyPC < 0 ||
       !VIsStart(states, p->CodeSize, (Size)(U32)bodyPC)) {
-    return VFail(L, "invalid generic-loop metadata");
+    return VFail(L, MLUA_E(130, "invalid generic-loop metadata"));
   }
   *body = (Size)(U32)bodyPC;
   *nvars = (Size)count;
@@ -294,7 +342,7 @@ static Bool VNLoopBody(MLuaState *L, MLuaProto *p, const U32 *states,
     pc += size;
   }
   if (!found || !VIsStart(states, p->CodeSize, *body)) {
-    return VFail(L, "numeric loop step has no matching preparation");
+    return VFail(L, MLUA_E(131, "numeric loop step has no matching preparation"));
   }
   return TRUE;
 }
@@ -309,11 +357,11 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
   Bool ok = FALSE;
 
   if (!MLuaSizeMul(p->CodeSize, sizeof(U32), &stateBytes)) {
-    return VFail(L, "bytecode verifier workspace too large");
+    return VFail(L, MLUA_E(121, "bytecode verifier workspace too large"));
   }
   states = (U32 *)MLuaAlloc(L, stateBytes);
   if (!states) {
-    return VFail(L, "out of memory verifying bytecode");
+    return VFail(L, MLUA_E(132, "out of memory verifying bytecode"));
   }
   if (parsed) {
     p->MaxStackSize = 255;
@@ -350,8 +398,7 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
       if ((VIsDynamic(in) ? VHeight(in) + 1 : VHeight(in)) > observedMax) {
         observedMax = VIsDynamic(in) ? VHeight(in) + 1 : VHeight(in);
       }
-      op = (MLuaOpCode)p->Code[pc];
-      b = size == 2 ? p->Code[pc + 1] : 0;
+      op = MLuaDecodeInstr(p->Code, pc, p->CodeSize, &b, &size);
       next = pc + size;
       out = in;
 
@@ -399,6 +446,7 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
 
       case OP_GETGLOBAL:
       case OP_GETFIELD_K:
+      case OP_LOADKX:
       case OP_NOT:
       case OP_UNM:
       case OP_LEN:
@@ -510,7 +558,7 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
             (Size)(U32)index >= p->ProtosSize ||
             !VApply(L, p, in, 1, 1, &out)) {
           if (!L->ErrorMsg)
-            VFail(L, "invalid stack-carried prototype index");
+            VFail(L, MLUA_E(133, "invalid stack-carried prototype index"));
           goto done;
         }
         break;
@@ -522,16 +570,18 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         Size exitTarget;
         U32 exitState;
         U32 bodyState;
-        if (pc < 4 || p->Code[pc - 4] != OP_LOADK ||
-            p->Code[pc - 2] != OP_LOADK ||
-            !VConstantInt(p, p->Code[pc - 3], &exitPC) ||
-            !VConstantInt(p, p->Code[pc - 1], &bodyPC) || bodyPC < 0 ||
+        Size head = pc;
+        U8 exitK, bodyK;
+        if (!VExpectPrev(p, states, &head, OP_LOADK, &bodyK) ||
+            !VExpectPrev(p, states, &head, OP_LOADK, &exitK) ||
+            !VConstantInt(p, exitK, &exitPC) ||
+            !VConstantInt(p, bodyK, &bodyPC) || bodyPC < 0 ||
             (Size)(U32)bodyPC != next || exitPC < 0 ||
             !VIsStart(states, p->CodeSize, (Size)(U32)exitPC) ||
             !VApply(L, p, in, 5, 0, &exitState) ||
             !VApply(L, p, in, 5, 1, &bodyState)) {
           if (!L->ErrorMsg)
-            VFail(L, "invalid numeric-loop metadata");
+            VFail(L, MLUA_E(134, "invalid numeric-loop metadata"));
           goto done;
         }
         exitTarget = (Size)(U32)exitPC;
@@ -566,7 +616,7 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         if (!VIsDynamic(in) ||
             !VGLoopInfo(L, p, states, pc, b, &body, &nvars)) {
           if (!L->ErrorMsg)
-            VFail(L, "generic loop does not consume call results");
+            VFail(L, MLUA_E(135, "generic loop does not consume call results"));
           goto done;
         }
         base = VHeight(in);
@@ -588,12 +638,12 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
           height = VHeight(in);
         }
         if (height < (Size)b + 1) {
-          VFail(L, "bytecode call stack underflow");
+          VFail(L, MLUA_E(136, "bytecode call stack underflow"));
           goto done;
         }
         base = height - (Size)b - 1;
         if (base >= p->MaxStackSize) {
-          VFail(L, "bytecode call has no result capacity");
+          VFail(L, MLUA_E(137, "bytecode call has no result capacity"));
           goto done;
         }
         if (op == OP_TAILCALL) {
@@ -604,6 +654,43 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         break;
       }
 
+      case OP_INTRINSIC: {
+        /* [f, Arity args] -> one value, like CALL1 Arity. Only sealed
+         * states run it (its library binding is fixed there). */
+        Size height = VHeight(in);
+        Size base;
+        if (b >= MLUA_INTRINSIC_COUNT || !MLuaIsSealed(L)) {
+          VFail(L, MLUA_E(138, "invalid bytecode intrinsic"));
+          goto done;
+        }
+        if (VIsDynamic(in) || height < (Size)MLuaIntrinsics[b].Arity + 1) {
+          VFail(L, MLUA_E(136, "bytecode call stack underflow"));
+          goto done;
+        }
+        base = height - (Size)MLuaIntrinsics[b].Arity - 1;
+        out = VFixed(base + 1);
+        break;
+      }
+
+      case OP_CALL0:
+      case OP_CALL1: {
+        /* CALL B then ADJUST 0/1: a fixed height afterwards */
+        Size height = VIsDynamic(in) ? VHeight(in) + 1 : VHeight(in);
+        Size base;
+        if (height < (Size)b + 1) {
+          VFail(L, MLUA_E(136, "bytecode call stack underflow"));
+          goto done;
+        }
+        base = height - (Size)b - 1;
+        if (base + (Size)(op - OP_CALL0) > p->MaxStackSize ||
+            base >= p->MaxStackSize) {
+          VFail(L, MLUA_E(137, "bytecode call has no result capacity"));
+          goto done;
+        }
+        out = VFixed(base + (Size)(op - OP_CALL0));
+        break;
+      }
+
       case OP_CALLM: {
         Size resultBase;
         if (VIsDynamic(in)) {
@@ -611,18 +698,18 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         } else {
           Size count = VLRCount(in);
           if (count == (Size)-1 || VLRBase(in) + count != VHeight(in)) {
-            VFail(L, "bytecode CALLM has no live result segment");
+            VFail(L, MLUA_E(139, "bytecode CALLM has no live result segment"));
             goto done;
           }
           resultBase = VLRBase(in);
         }
         if (resultBase < (Size)b + 1) {
-          VFail(L, "bytecode CALLM stack underflow");
+          VFail(L, MLUA_E(140, "bytecode CALLM stack underflow"));
           goto done;
         }
         resultBase -= (Size)b + 1;
         if (resultBase >= p->MaxStackSize) {
-          VFail(L, "bytecode call has no result capacity");
+          VFail(L, MLUA_E(137, "bytecode call has no result capacity"));
           goto done;
         }
         out = VDynamic(resultBase);
@@ -631,12 +718,12 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
 
       case OP_VARARG:
         if (!p->IsVararg) {
-          VFail(L, "bytecode VARARG used by non-vararg function");
+          VFail(L, MLUA_E(141, "bytecode VARARG used by non-vararg function"));
           goto done;
         }
         if (b == 0) {
           if (VIsDynamic(in)) {
-            VFail(L, "bytecode nests variable result segments");
+            VFail(L, MLUA_E(142, "bytecode nests variable result segments"));
             goto done;
           }
           out = VDynamic(VHeight(in));
@@ -654,13 +741,13 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         } else {
           count = VLRCount(in);
           if (count == (Size)-1 || VLRBase(in) + count != VHeight(in)) {
-            VFail(L, "bytecode ADJUST has no live result segment");
+            VFail(L, MLUA_E(143, "bytecode ADJUST has no live result segment"));
             goto done;
           }
           base = VLRBase(in);
         }
         if (!MLuaSizeAdd(base, b, &height) || height > p->MaxStackSize) {
-          VFail(L, "bytecode ADJUST exceeds evaluator stack");
+          VFail(L, MLUA_E(144, "bytecode ADJUST exceeds evaluator stack"));
           goto done;
         }
         out = VFixed(height);
@@ -675,13 +762,13 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         } else {
           count = VLRCount(in);
           if (count == (Size)-1 || VLRBase(in) + count != VHeight(in)) {
-            VFail(L, "bytecode APPENDM has no live result segment");
+            VFail(L, MLUA_E(145, "bytecode APPENDM has no live result segment"));
             goto done;
           }
           base = VLRBase(in);
         }
         if (base == 0) {
-          VFail(L, "bytecode APPENDM has no table operand");
+          VFail(L, MLUA_E(146, "bytecode APPENDM has no table operand"));
           goto done;
         }
         out = VFixed(base);
@@ -692,14 +779,14 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
       case OP_RET0:
       case OP_RET1:
         if (VIsDynamic(in) && op == OP_RET0) {
-          VFail(L, "bytecode RET0 cannot consume variable results");
+          VFail(L, MLUA_E(147, "bytecode RET0 cannot consume variable results"));
           goto done;
         }
         if (!VIsDynamic(in)) {
           Size height = VHeight(in);
           Size need = op == OP_RET ? b : (op == OP_RET1 ? 1 : 0);
           if (height < need || (need == 0 && height >= p->MaxStackSize)) {
-            VFail(L, "bytecode return stack out of range");
+            VFail(L, MLUA_E(148, "bytecode return stack out of range"));
             goto done;
           }
         }
@@ -707,7 +794,7 @@ static Bool VVerifyCode(MLuaState *L, MLuaProto *p, Bool parsed) {
         break;
 
       default:
-        VFail(L, "invalid bytecode opcode");
+        VFail(L, MLUA_E(123, "invalid bytecode opcode"));
         goto done;
       }
 
@@ -744,13 +831,13 @@ static Bool VVerifyTree(MLuaState *L, MLuaProto *p, MLuaProto *parent,
                         Size depth, Bool parsed) {
   Size i;
   if (!p || depth >= MLUA_UNDUMP_MAX_DEPTH) {
-    return VFail(L, "bytecode prototype nesting too deep");
+    return VFail(L, MLUA_E(81, "bytecode prototype nesting too deep"));
   }
   if (p->UpvaluesSize > 255) {
-    return VFail(L, "bytecode upvalue table too large");
+    return VFail(L, MLUA_E(85, "bytecode upvalue table too large"));
   }
   if (!parent && p->UpvaluesSize != 0) {
-    return VFail(L, "bytecode root function has upvalues");
+    return VFail(L, MLUA_E(149, "bytecode root function has upvalues"));
   }
   if (parent) {
     for (i = 0; i < p->UpvaluesSize; i++) {
@@ -758,7 +845,7 @@ static Bool VVerifyTree(MLuaState *L, MLuaProto *p, MLuaProto *parent,
       if (d.InStack > 1 ||
           (d.InStack && (Size)d.Index >= parent->NumLocals) ||
           (!d.InStack && (Size)d.Index >= parent->UpvaluesSize)) {
-        return VFail(L, "invalid bytecode upvalue descriptor");
+        return VFail(L, MLUA_E(88, "invalid bytecode upvalue descriptor"));
       }
     }
   }
@@ -788,3 +875,5 @@ Bool MLuaVerifyParsedProto(MLuaState *L, MLuaProto *proto) {
   L->ErrorMsg = NULL;
   return VVerifyTree(L, proto, NULL, 0, TRUE);
 }
+
+#endif /* MLUA_ENABLE_VERIFIER */

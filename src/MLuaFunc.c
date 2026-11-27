@@ -12,68 +12,26 @@
 
 MLuaClosure *MLuaClosureNew(MLuaState *L, MLuaProto *proto,
                             Size numUpvalues) {
-  Size size;
   MLuaGCHeader *header;
   MLuaClosure *cl;
-  Size i;
+  Size n, i;
 
-  Size upvalueBytes;
-  if (numUpvalues > 255 ||
-      !MLuaSizeMul(numUpvalues, sizeof(MLuaUpvalue *), &upvalueBytes) ||
-      !MLuaSizeAdd(sizeof(MLuaClosure), upvalueBytes, &size) ||
-      size < sizeof(MLuaGCHeader)) {
+  if (!proto || numUpvalues > 255 || proto->UpvaluesSize > 255) {
     return NULL;
   }
-  header = MLuaAllocObject(L, OBJTYPE_FUNCTION,
-                           size - sizeof(MLuaGCHeader));
-
+  n = proto->UpvaluesSize;
+  header = MLuaAllocObjectNC(L, OBJTYPE_FUNCTION,
+                             sizeof(MLuaClosure) - sizeof(MLuaGCHeader) +
+                                 n * sizeof(MLuaUpvalue *));
   if (!header) {
     return NULL;
   }
-
   cl = MLUA_CLOSURE(header);
   cl->Proto = proto;
-  cl->NumUpvalues = (U8)numUpvalues;
-
-  /* Initialize upvalue pointers to NULL */
-  for (i = 0; i < numUpvalues; i++) {
+  for (i = 0; i < n; i++) {
     MLUA_CLOSURE_UPVALS(cl)[i] = NULL;
   }
-
   return cl;
-}
-
-MLuaCClosure *MLuaCClosureNew(MLuaState *L, MLuaCFunction func,
-                              U8 numUpvalues) {
-  Size size;
-  Size upvalueBytes;
-  MLuaGCHeader *header;
-  MLuaCClosure *cc;
-  int i;
-
-  if (!MLuaSizeMul((Size)numUpvalues, sizeof(MLuaValue), &upvalueBytes) ||
-      !MLuaSizeAdd(sizeof(MLuaCClosure), upvalueBytes, &size) ||
-      size < sizeof(MLuaGCHeader)) {
-    return NULL;
-  }
-  header = MLuaAllocObject(L, OBJTYPE_FUNCTION,
-                           size - sizeof(MLuaGCHeader));
-
-  if (!header) {
-    return NULL;
-  }
-
-  cc = MLUA_CCLOSURE(header);
-  cc->Func = func;
-  cc->NumUpvalues = numUpvalues;
-  cc->IsCClosure = 1;
-
-  /* Initialize upvalues to nil */
-  for (i = 0; i < numUpvalues; i++) {
-    MLUA_CCLOSURE_UPVALS(cc)[i] = MLUA_NIL;
-  }
-
-  return cc;
 }
 
 /* ========================================================================== */
@@ -89,10 +47,10 @@ MLuaUpvalue *MLuaUpvalueNew(MLuaState *L, MLuaValue *slot) {
     return NULL;
   }
 
+  MLUA_GCSETFLAG(header, GCFLAG_UVOPEN);
   uv = MLUA_UPVALUE(header);
   uv->Location = slot;
-  uv->Closed = MLUA_NIL;
-  uv->Next = NULL;
+  uv->U.Next = NULL;
 
   return uv;
 }
@@ -102,9 +60,12 @@ void MLuaUpvalueClose(MLuaUpvalue *uv) {
     return;
 
   /* Copy value from stack to internal storage */
-  uv->Closed = *uv->Location;
-  /* Point to internal storage */
-  uv->Location = &uv->Closed;
+  uv->U.Closed = *uv->Location;
+  /* Point to internal storage. The collector reads open/closed from the
+   * flag, never from the pointer: a rebased open Location can coincide
+   * with some upvalue's pre-move &Closed. */
+  uv->Location = &uv->U.Closed;
+  MLUA_GCCLEARFLAG(&uv->Header, GCFLAG_UVOPEN);
 }
 
 /*
@@ -118,7 +79,7 @@ MLuaUpvalue *MLuaFindUpvalue(MLuaState *L, MLuaValue *slot) {
   MLuaUpvalue *newUv;
 
   /* Search for existing upvalue pointing to this slot */
-  for (uv = L->OpenUpvalues; uv != NULL; uv = uv->Next) {
+  for (uv = L->OpenUpvalues; uv != NULL; uv = uv->U.Next) {
     if (uv->Location == slot) {
       /* Found existing upvalue for this slot */
       return uv;
@@ -137,9 +98,9 @@ MLuaUpvalue *MLuaFindUpvalue(MLuaState *L, MLuaValue *slot) {
   }
 
   /* Insert into list at correct position */
-  newUv->Next = uv;
+  newUv->U.Next = uv;
   if (prev) {
-    prev->Next = newUv;
+    prev->U.Next = newUv;
   } else {
     L->OpenUpvalues = newUv;
   }
@@ -155,50 +116,7 @@ void MLuaCloseUpvalues(MLuaState *L, MLuaValue *level) {
    */
   while (L->OpenUpvalues != NULL && L->OpenUpvalues->Location >= level) {
     MLuaUpvalue *uv = L->OpenUpvalues;
-    L->OpenUpvalues = uv->Next;
+    L->OpenUpvalues = uv->U.Next;
     MLuaUpvalueClose(uv);
   }
-}
-
-/* ========================================================================== */
-/* Closure Type Checking                                                      */
-/* ========================================================================== */
-
-/*
- * Check if a value is a Lua closure (not C closure).
- */
-Bool MLuaIsLuaClosure(MLuaValue v) {
-  MLuaClosure *cl;
-
-  if (!IsPtr(v)) {
-    return FALSE;
-  }
-
-  cl = (MLuaClosure *)GetPtr(v);
-  /* Check if it's a function and not a C closure */
-  if (MLUA_OBJTYPE(&cl->Header) != OBJTYPE_FUNCTION) {
-    return FALSE;
-  }
-
-  /* C closures have IsCClosure flag at specific offset */
-  /* For Lua closures, we check if Proto is non-null */
-  return cl->Proto != NULL;
-}
-
-/*
- * Check if a value is a C function/closure.
- */
-Bool MLuaIsCFunction(MLuaValue v) {
-  MLuaCClosure *cc;
-
-  if (!IsPtr(v)) {
-    return FALSE;
-  }
-
-  cc = (MLuaCClosure *)GetPtr(v);
-  if (MLUA_OBJTYPE(&cc->Header) != OBJTYPE_FUNCTION) {
-    return FALSE;
-  }
-
-  return cc->IsCClosure != 0;
 }

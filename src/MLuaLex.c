@@ -11,6 +11,57 @@
 /* Character Classification                                                   */
 /* ========================================================================== */
 
+#if MLUA_LEX_CLASS_TABLE
+/*
+ * One table load per byte instead of a chain of range compares. Bytes >=
+ * 0x80 are classified arithmetically (every one continues an identifier; the
+ * UTF-8 lead bytes 0xC0.. also start one), so the table covers ASCII only.
+ */
+#define CC_DIGIT 1
+#define CC_ALPHA 2 /* letters and '_' */
+#define CC_SPACE 4
+#define CC_HEX 8
+#define CC_ALNUM (CC_DIGIT | CC_ALPHA)
+#define CC_D (CC_DIGIT | CC_HEX)
+#define CC_X (CC_ALPHA | CC_HEX)
+#define CC_A CC_ALPHA
+static const U8 CharClass[128] = {
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    CC_SPACE, CC_SPACE,
+    0,    0,    CC_SPACE, 0, 0,  0,    0,    0,    0,    0,    0,
+    0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+    CC_SPACE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* ' '../ */
+    CC_D, CC_D, CC_D, CC_D, CC_D, CC_D, CC_D, CC_D, CC_D, CC_D, /* 0-9 */
+    0,    0,    0,    0,    0,    0,    0,                    /* :..@ */
+    CC_X, CC_X, CC_X, CC_X, CC_X, CC_X, CC_A, CC_A, CC_A, CC_A, CC_A,
+    CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A,
+    CC_A, CC_A, CC_A, CC_A,                                     /* A-Z */
+    0,    0,    0,    0,    CC_A, 0,                          /* [..` */
+    CC_X, CC_X, CC_X, CC_X, CC_X, CC_X, CC_A, CC_A, CC_A, CC_A, CC_A,
+    CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A, CC_A,
+    CC_A, CC_A, CC_A, CC_A,                                     /* a-z */
+    0,    0,    0,    0,    0};
+#define CLASS_OF(c) (CharClass[(U8)(c) & 0x7F])
+
+static Bool IsDigit(char c) {
+  return (U8)c < 0x80 && (CLASS_OF(c) & CC_DIGIT);
+}
+/* Identifier start: ASCII letters, '_', UTF-8 lead bytes (11xxxxxx) */
+static Bool IsAlpha(char c) {
+  U8 u = (U8)c;
+  return u >= 0xC0 || (u < 0x80 && (CLASS_OF(c) & CC_ALPHA));
+}
+/* Identifier continuation: also digits and UTF-8 continuation bytes */
+static Bool IsAlnum(char c) {
+  U8 u = (U8)c;
+  return u >= 0x80 || (CLASS_OF(c) & CC_ALNUM);
+}
+static Bool IsSpace(char c) {
+  return (U8)c < 0x80 && (CLASS_OF(c) & CC_SPACE);
+}
+static Bool IsHexDigit(char c) {
+  return (U8)c < 0x80 && (CLASS_OF(c) & CC_HEX);
+}
+#else
 static Bool IsDigit(char c) { return c >= '0' && c <= '9'; }
 
 /*
@@ -60,6 +111,7 @@ static Bool IsSpace(char c) {
 static Bool IsHexDigit(char c) {
   return IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
+#endif /* MLUA_LEX_CLASS_TABLE */
 
 /* ========================================================================== */
 /* Keyword Table                                                              */
@@ -67,30 +119,46 @@ static Bool IsHexDigit(char c) {
 
 typedef struct {
   const char *Name;
-  MLuaTokenType Type;
+  U8 Len;
+  U8 Type; /* MLuaTokenType */
 } Keyword;
 
 static const Keyword Keywords[] = {
-    {"and", TK_AND},       {"break", TK_BREAK},   {"do", TK_DO},
-    {"else", TK_ELSE},     {"elseif", TK_ELSEIF}, {"end", TK_END},
-    {"false", TK_FALSE},   {"for", TK_FOR},       {"function", TK_FUNCTION},
-    {"if", TK_IF},         {"in", TK_IN},         {"local", TK_LOCAL},
-    {"nil", TK_NIL},       {"not", TK_NOT},       {"or", TK_OR},
-    {"repeat", TK_REPEAT}, {"return", TK_RETURN}, {"then", TK_THEN},
-    {"true", TK_TRUE},     {"until", TK_UNTIL},   {"while", TK_WHILE},
-    {NULL, TK_EOF} /* Sentinel */
+    {"and", 3, TK_AND},       {"break", 5, TK_BREAK},   {"do", 2, TK_DO},
+    {"else", 4, TK_ELSE},     {"elseif", 6, TK_ELSEIF}, {"end", 3, TK_END},
+    {"false", 5, TK_FALSE},   {"for", 3, TK_FOR},
+    {"function", 8, TK_FUNCTION},                       {"if", 2, TK_IF},
+    {"in", 2, TK_IN},         {"local", 5, TK_LOCAL},   {"nil", 3, TK_NIL},
+    {"not", 3, TK_NOT},       {"or", 2, TK_OR},         {"repeat", 6, TK_REPEAT},
+    {"return", 6, TK_RETURN}, {"then", 4, TK_THEN},     {"true", 4, TK_TRUE},
+    {"until", 5, TK_UNTIL},   {"while", 5, TK_WHILE},
 };
 
+/*
+ * Perfect hash: the 21 keywords differ in (first byte, last byte, length),
+ * and multiplying that 24-bit key by the magic 0x4895D sends each one to a
+ * distinct slot among 32 (the top five bits of the product). A name is then
+ * a keyword only if it matches the single candidate in its slot: one
+ * multiply and at most one compare instead of a scan of all 21. The table
+ * holds 1 + the index into Keywords (0 = empty); TestLex pins it.
+ */
+#define MLUA_KEYWORD_MAGIC 0x4895DUL
+static const U8 KeywordSlot[32] = {5,  19, 14, 17, 10, 0, 18, 16, 0,  11, 0,
+                                   0,  0,  0,  0,  2,  7, 0,  15, 3,  21, 9,
+                                   20, 0,  8,  0,  1,  12, 0, 13, 6,  4};
+
 static MLuaTokenType LookupKeyword(const char *name, Size len) {
-  const Keyword *kw;
-
-  for (kw = Keywords; kw->Name != NULL; kw++) {
-    Size kwLen = StrLen(kw->Name);
-    if (kwLen == len && MemCmp(kw->Name, name, len) == 0) {
-      return kw->Type;
-    }
+  U32 key;
+  U8 slot;
+  if (len < 2 || len > 8) {
+    return TK_NAME;
   }
-
+  key = ((U32)(U8)name[0] << 16) | ((U32)(U8)name[len - 1] << 8) | (U32)len;
+  slot = KeywordSlot[(U32)(key * (U32)MLUA_KEYWORD_MAGIC) >> 27];
+  if (slot && Keywords[slot - 1].Len == len &&
+      MemCmp(Keywords[slot - 1].Name, name, len) == 0) {
+    return (MLuaTokenType)Keywords[slot - 1].Type;
+  }
   return TK_NAME; /* Not a keyword, it's an identifier */
 }
 
@@ -257,7 +325,7 @@ static void ScanNumber(MLuaLexer *lex) {
       }
 
       if (!IsDigit(Peek(lex))) {
-        SetError(lex, "invalid number: expected exponent digits");
+        SetError(lex, MLUA_E(5, "invalid number: expected exponent digits"));
         return;
       }
 
@@ -392,7 +460,7 @@ static void ScanString(MLuaLexer *lex, char quote) {
         hasEscape = TRUE;
         break;
       default:
-        SetError(lex, "invalid escape sequence");
+        SetError(lex, MLUA_E(7, "invalid escape sequence"));
         return;
       }
     }
@@ -401,7 +469,7 @@ static void ScanString(MLuaLexer *lex, char quote) {
   }
 
   if (Peek(lex) != quote) {
-    SetError(lex, "unfinished string");
+    SetError(lex, MLUA_E(6, "unfinished string"));
     return;
   }
 
@@ -424,7 +492,7 @@ static void ScanString(MLuaLexer *lex, char quote) {
     Size i;
 
     if (!buf) {
-      SetError(lex, "out of memory");
+      SetError(lex, MLUA_E(4, "out of memory"));
       return;
     }
 
@@ -453,7 +521,7 @@ static void ScanLongString(MLuaLexer *lex) {
   }
 
   if (Peek(lex) != '[') {
-    SetError(lex, "invalid long string delimiter");
+    SetError(lex, MLUA_E(8, "invalid long string delimiter"));
     return;
   }
   Advance(lex); /* Skip second [ */
@@ -489,7 +557,7 @@ static void ScanLongString(MLuaLexer *lex) {
     }
   }
 
-  SetError(lex, "unfinished long string");
+  SetError(lex, MLUA_E(9, "unfinished long string"));
 }
 
 static void ScanName(MLuaLexer *lex) {
@@ -532,7 +600,7 @@ MLuaTokenType MLuaLexNext(MLuaLexer *lex) {
 
   /* Use lookahead if available */
   if (lex->HasLookahead) {
-    lex->Token = lex->Lookahead;
+    MemCpy(&lex->Token, &lex->Lookahead, sizeof(lex->Token));
     lex->HasLookahead = FALSE;
     return lex->Token.Type;
   }
@@ -618,7 +686,7 @@ MLuaTokenType MLuaLexNext(MLuaLexer *lex) {
       lex->Token.Type = TK_NE;
       return TK_NE;
     }
-    SetError(lex, "unexpected character '~'");
+    SetError(lex, MLUA_E(10, "unexpected character '~'"));
     return TK_ERROR;
 
   case '<':
@@ -668,17 +736,20 @@ MLuaTokenType MLuaLexNext(MLuaLexer *lex) {
       ScanName(lex);
       return lex->Token.Type;
     }
-    SetError(lex, "unexpected character");
+    SetError(lex, MLUA_E(11, "unexpected character"));
     return TK_ERROR;
   }
 }
 
 MLuaTokenType MLuaLexPeek(MLuaLexer *lex) {
   if (!lex->HasLookahead) {
-    MLuaToken saved = lex->Token;
+    /* Explicit project copies avoid compiler-emitted libc memcpy calls on
+     * freestanding MIPS (aggregate assignment can lower to memcpy). */
+    MLuaToken saved;
+    MemCpy(&saved, &lex->Token, sizeof(saved));
     MLuaLexNext(lex);
-    lex->Lookahead = lex->Token;
-    lex->Token = saved;
+    MemCpy(&lex->Lookahead, &lex->Token, sizeof(lex->Token));
+    MemCpy(&lex->Token, &saved, sizeof(saved));
     lex->HasLookahead = TRUE;
   }
   return lex->Lookahead.Type;

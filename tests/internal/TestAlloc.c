@@ -7,6 +7,7 @@
 #include "MLuaCore.h"
 #include "MLuaDump.h"
 #include "MLuaGC.h"
+#include "MLuaInternal.h"
 #include "MLuaString.h"
 #include "MLuaVM.h"
 #include <stdio.h>
@@ -123,14 +124,32 @@ TEST(StateInit_NullMemory) {
   ASSERT_EQ(L, NULL); /* Should fail - null memory */
 }
 
+/* Room for a full value stack plus the doubling copies on the way there */
+static U8 StackHeap[MLUA_STACK_SLOTS_MAX * sizeof(MLuaValue) * 3]
+    MLUA_ALIGNAS(MLUA_ALIGNMENT);
+
 TEST(StateInit_EvalStackInitialized) {
-  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaState *L = MLuaStateInit(StackHeap, sizeof(StackHeap));
+  Size i;
   ASSERT_NE(L, NULL);
   ASSERT_NE(L->EvalStack, NULL);
   ASSERT_EQ(L->EvalTop, 0);
-  ASSERT_EQ(L->EvalStackSize, MLUA_DEFAULT_STACK_SIZE);
+  /* The value stack (locals + operands) starts small and grows on demand
+   * up to the configured maximum */
+  ASSERT_EQ(L->EvalStackSize, MLUA_MAIN_STACK_SLOTS);
   /* EvalStack should be initialized to nil */
   ASSERT(IsNil(L->EvalStack[0]));
+  for (i = 0; i < MLUA_STACK_SLOTS_MAX; i++) {
+    MLuaPush(L, MakeInt((I32)i));
+    ASSERT_EQ(L->ErrorMsg, NULL);
+  }
+  ASSERT_EQ(L->EvalStackSize, MLUA_STACK_SLOTS_MAX);
+  ASSERT_EQ(GetInt(L->EvalStack[MLUA_STACK_SLOTS_MAX - 1]),
+            (I32)(MLUA_STACK_SLOTS_MAX - 1));
+  ASSERT_EQ(GetInt(L->EvalStack[0]), 0);
+  MLuaPush(L, MLUA_NIL); /* past the maximum: refused */
+  ASSERT_NE(L->ErrorMsg, NULL);
+  ASSERT_EQ(L->EvalTop, (Size)MLUA_STACK_SLOTS_MAX);
 }
 
 /* ========================================================================== */
@@ -207,7 +226,7 @@ TEST(AllocObject_Basic) {
   MLuaGCHeader *obj = MLuaAllocObject(L, OBJTYPE_STRING, 32);
   ASSERT_NE(obj, NULL);
   ASSERT_EQ(MLUA_OBJTYPE(obj), OBJTYPE_STRING);
-  ASSERT_EQ(obj->Flags & ~GCFLAG_TYPE_MASK, 0); /* No GC flags set */
+  ASSERT_EQ(MLUA_GCFLAGS(obj) & ~GCFLAG_TYPE_MASK, 0); /* No GC flags set */
 }
 
 TEST(AllocObject_DataAccess) {
@@ -275,6 +294,95 @@ TEST(CheckedSizeArithmetic) {
   ASSERT(!MLuaSizeMul((Size)-1, 2, &out));
 }
 
+TEST(Alloc_ShrinkTail) {
+  /* In-place release of a RAW buffer's slack: at the heap top the bytes
+   * return at once; elsewhere a dead filler keeps the heap walkable and a
+   * collection reclaims it while the kept prefix survives intact. */
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  U8 *top, *mid;
+  MLuaGCRef rTop, rMid;
+  Size before, i;
+  ASSERT_NE(L, NULL);
+  mid = MLuaAlloc(L, 256);
+  top = MLuaAlloc(L, 256);
+  ASSERT(mid && top);
+  for (i = 0; i < 24; i++) {
+    mid[i] = (U8)(i + 1);
+    top[i] = (U8)(i + 101);
+  }
+  before = L->HeapTop;
+  MLuaAllocShrinkTail(L, top, 24);
+  ASSERT_EQ(MLuaObjectSize(MLUA_OBJHEADER(top)),
+            ALIGN_UP(sizeof(MLuaGCHeader) + 24, MLUA_ALIGNMENT));
+  ASSERT_EQ(before - L->HeapTop, ALIGN_UP(sizeof(MLuaGCHeader) + 256,
+                                          MLUA_ALIGNMENT) -
+                                     ALIGN_UP(sizeof(MLuaGCHeader) + 24,
+                                              MLUA_ALIGNMENT));
+  before = L->HeapTop;
+  MLuaAllocShrinkTail(L, mid, 24); /* not at the top: becomes a filler */
+  ASSERT_EQ(L->HeapTop, before);
+  MLuaAllocShrinkTail(L, mid, 300); /* growing is never a shrink */
+  ASSERT_EQ(MLuaObjectSize(MLUA_OBJHEADER(mid)),
+            ALIGN_UP(sizeof(MLuaGCHeader) + 24, MLUA_ALIGNMENT));
+  MLuaPushGCRef(L, &rMid, MakePtr(MLUA_OBJHEADER(mid)));
+  MLuaPushGCRef(L, &rTop, MakePtr(MLUA_OBJHEADER(top)));
+  MLuaGCCollect(L);
+  ASSERT(L->HeapTop < before); /* the filler was reclaimed */
+  mid = (U8 *)GetPtr(rMid.Value) + sizeof(MLuaGCHeader);
+  top = (U8 *)GetPtr(rTop.Value) + sizeof(MLuaGCHeader);
+  for (i = 0; i < 24; i++) {
+    ASSERT_EQ(mid[i], (U8)(i + 1));
+    ASSERT_EQ(top[i], (U8)(i + 101));
+  }
+  MLuaPopGCRef(L, &rTop);
+  MLuaPopGCRef(L, &rMid);
+}
+
+TEST(Alloc_TailGrowth) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  U8 *p;
+  MLuaGCRef root;
+  Size top, span, peak, cycle;
+  ASSERT_NE(L, NULL);
+  ASSERT_NE(MLuaAlloc(L, 80), NULL); /* garbage before the live raw object */
+  p = MLuaAlloc(L, 16);
+  ASSERT_NE(p, NULL);
+  p[0] = 42;
+  p[15] = 99;
+  top = L->HeapTop;
+  span = MLuaObjectSize(MLUA_OBJHEADER(p));
+  cycle = L->GCCycleCount;
+  L->GCThreshold = top;
+  ASSERT(MLuaAllocGrowTail(L, p, 128));
+  ASSERT_EQ(L->HeapTop - top,
+            MLuaObjectSize(MLUA_OBJHEADER(p)) - span);
+  ASSERT_EQ(p[0], 42);
+  ASSERT_EQ(p[15], 99);
+  ASSERT(L->GCPending);
+  ASSERT_EQ(L->GCCycleCount, cycle); /* growth cannot collect */
+  top = L->HeapTop;
+  peak = L->HeapPeak;
+  span = MLuaObjectSize(MLUA_OBJHEADER(p));
+  ASSERT(!MLuaAllocGrowTail(L, p, (Size)-1));
+  ASSERT(!MLuaAllocGrowTail(L, p, L->HeapSize));
+  ASSERT_EQ(L->HeapTop, top);
+  ASSERT_EQ(L->HeapPeak, peak);
+  ASSERT_EQ(MLuaObjectSize(MLUA_OBJHEADER(p)), span);
+  MemSet(p + 16, 0, 112);
+  MLuaPushGCRef(L, &root, MakePtr(MLUA_OBJHEADER(p)));
+  MLuaGCCollect(L);
+  p = MLUA_OBJDATA((MLuaGCHeader *)GetPtr(root.Value));
+  ASSERT_EQ(p[0], 42);
+  ASSERT_EQ(p[15], 99);
+  ASSERT_EQ(MLuaObjectSize(MLUA_OBJHEADER(p)), span);
+  ASSERT(MLuaAllocGrowTail(L, p, 256));
+  ASSERT_NE(MLuaAlloc(L, 16), NULL); /* p is no longer the tail */
+  top = L->HeapTop;
+  ASSERT(!MLuaAllocGrowTail(L, p, 512));
+  ASSERT_EQ(L->HeapTop, top);
+  MLuaPopGCRef(L, &root);
+}
+
 TEST(VectorGC_ReclaimsAndFreesState) {
   CountingAllocator counter = {0, 0, 0};
   MLuaState *L =
@@ -313,6 +421,23 @@ TEST(VectorGC_ReclaimsAndFreesState) {
   MLuaFreeState(L);
   ASSERT_EQ(counter.Outstanding, 0);
   ASSERT_EQ(counter.Allocations, counter.Frees);
+}
+
+TEST(Vector_TailGrowthDeclines) {
+  CountingAllocator counter = {0, 0, 0};
+  MLuaState *L = MLuaNewVectorState(&counter, CountingAlloc, CountingFree);
+  U8 *p;
+  Size top;
+  ASSERT_NE(L, NULL);
+  p = MLuaAlloc(L, 16);
+  ASSERT_NE(p, NULL);
+  p[0] = 42;
+  top = L->HeapTop;
+  ASSERT(!MLuaAllocGrowTail(L, p, 128));
+  ASSERT_EQ(L->HeapTop, top);
+  ASSERT_EQ(p[0], 42);
+  MLuaFreeState(L);
+  ASSERT_EQ(counter.Outstanding, 0);
 }
 
 TEST(VectorGC_ReusesWithoutFreeFunction) {
@@ -355,18 +480,27 @@ TEST(VectorGC_FailedBytecodeLoadReclaimed) {
                           MLUA_BYTECODE_FLOAT_IEEE754};
   Size withFailure;
   Size freesBefore;
+  Bool heapError;
 
   ASSERT_NE(L, NULL);
   ASSERT_EQ(MLuaLoadBytecode(L, (const char *)truncated, sizeof(truncated),
                             "truncated"),
             MLUA_ERRRUN);
+  /* The loader's garbage is its public error value: a heap string, except
+     in MLUA_ERROR_CODES builds, whose "E<n>" fits an inline short string */
+  heapError = IsPtr(MLuaGetStack(L, -1));
+  ASSERT(heapError || IsShortStr(MLuaGetStack(L, -1)));
   withFailure = MLuaMemoryUsed(L);
   freesBefore = counter.Frees;
   MLuaSetTop(L, 0); /* discard the loader's public error value */
   MLuaGCCollect(L);
   MLuaGCCollect(L);
-  ASSERT_LT(MLuaMemoryUsed(L), withFailure);
-  ASSERT_GT(counter.Frees, freesBefore);
+  if (heapError) {
+    ASSERT_LT(MLuaMemoryUsed(L), withFailure);
+    ASSERT_GT(counter.Frees, freesBefore);
+  } else {
+    ASSERT(MLuaMemoryUsed(L) <= withFailure);
+  }
   MLuaFreeState(L);
   ASSERT_EQ(counter.Outstanding, 0);
 }
@@ -389,6 +523,32 @@ TEST(VectorGC_CoroutineBuffersSurvive) {
   ASSERT_EQ(MLuaDoString(L, finish, StrLen(finish), "vector-coro"), MLUA_OK);
   ASSERT_EQ(MLuaGetIntVal(MLuaGetGlobal(L, "b")), 9);
   MLuaGCCollect(L);
+  MLuaFreeState(L);
+  ASSERT_EQ(counter.Outstanding, 0);
+}
+
+TEST(VectorGC_DeadCoroutineBuffersReclaimed) {
+  CountingAllocator counter = {0, 0, 0};
+  MLuaState *L = MLuaNewVectorState(&counter, CountingAlloc, CountingFree);
+  MLuaMemoryStats before, after;
+  MLuaThread *th;
+  const char *start =
+      "co=coroutine.create(function() coroutine.yield(42); return 9 end); "
+      "assert(coroutine.resume(co))";
+  const char *finish = "assert(coroutine.resume(co))";
+  ASSERT_NE(L, NULL);
+  MLuaOpenLibs(L);
+  ASSERT_EQ(MLuaDoString(L, start, StrLen(start), "vector-retain"), MLUA_OK);
+  MLuaGCCollect(L);
+  MLuaGetMemoryStats(L, &before);
+  ASSERT_EQ(MLuaDoString(L, finish, StrLen(finish), "vector-retain"), MLUA_OK);
+  MLuaGCCollect(L);
+  MLuaGetMemoryStats(L, &after);
+  th = MLUA_THREAD((MLuaGCHeader *)GetPtr(MLuaGetGlobal(L, "co")));
+  ASSERT_EQ(th->Status, THREAD_DEAD);
+  ASSERT_EQ(th->Ctx.EvalStack, NULL);
+  ASSERT_EQ(th->Ctx.Frames, NULL);
+  ASSERT_LT(after.HeapUsed, before.HeapUsed);
   MLuaFreeState(L);
   ASSERT_EQ(counter.Outstanding, 0);
 }
@@ -422,11 +582,15 @@ int main(void) {
   printf("\nMemory Statistics:\n");
   RUN_TEST(MemoryStats);
   RUN_TEST(CheckedSizeArithmetic);
+  RUN_TEST(Alloc_TailGrowth);
+  RUN_TEST(Alloc_ShrinkTail);
+  RUN_TEST(Vector_TailGrowthDeclines);
   RUN_TEST(VectorGC_ReclaimsAndFreesState);
   RUN_TEST(VectorGC_ReusesWithoutFreeFunction);
   RUN_TEST(VectorGC_FailedBytecodeLoadReclaimed);
 #if MLUA_ENABLE_COMPILER
   RUN_TEST(VectorGC_CoroutineBuffersSurvive);
+  RUN_TEST(VectorGC_DeadCoroutineBuffersReclaimed);
 #endif
 
   printf("\n========================\n");

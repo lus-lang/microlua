@@ -3,6 +3,10 @@
  * Tests for MLuaValue.c (tagged pointer representation)
  */
 
+/* Force the divider-free % path so every build tests it (the result must
+ * equal C's truncated %) */
+#undef MLUA_INT_MOD_POW2
+#define MLUA_INT_MOD_POW2 1
 #include "MLuaCore.h"
 #include "MLuaValue.h"
 #include <stdio.h>
@@ -240,6 +244,31 @@ TEST(RawEquality) {
 /* Main                                                                       */
 /* ========================================================================== */
 
+TEST(ModPow2MatchesTruncatedMod) {
+  static const I32 divisors[] = {1,  2,  4,   8,   64,  1024, 1 << 30, -1,
+                                 -2, -8, -64, 3,   7,   10,   -9,      100,
+                                 MLUA_INT_MIN, MLUA_INT_MAX};
+  static const I32 edges[] = {0,          1,           -1,  7,   -7,  8,
+                              -8,         9,           -9,  63,  -63, 64,
+                              -65,        MLUA_INT_MAX, MLUA_INT_MIN,
+                              MLUA_INT_MIN + 1, MLUA_INT_MAX - 1};
+  Size i, j;
+  I32 a;
+  for (i = 0; i < sizeof(divisors) / sizeof(divisors[0]); i++) {
+    I32 d = divisors[i];
+    for (j = 0; j < sizeof(edges) / sizeof(edges[0]); j++) {
+      a = edges[j];
+      if (d == -1 && a == MLUA_INT_MIN) {
+        continue; /* excluded by the contract (traps in C) */
+      }
+      ASSERT_EQ(MLuaI32Mod(a, d), a % d);
+    }
+    for (a = -5000; a <= 5000; a++) {
+      ASSERT_EQ(MLuaI32Mod(a, d), a % d);
+    }
+  }
+}
+
 int main(void) {
   printf("MicroLua Value Tests\n");
   printf("====================\n\n");
@@ -276,6 +305,7 @@ int main(void) {
 
   printf("\nRaw Equality:\n");
   RUN_TEST(RawEquality);
+  RUN_TEST(ModPow2MatchesTruncatedMod);
 
   printf("\n====================\n");
   printf("Results: %d passed, %d failed\n", TestsPassed, TestsFailed);

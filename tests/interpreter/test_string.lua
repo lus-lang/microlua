@@ -285,6 +285,48 @@ test.describe("unicode awareness", function()
         test.expect(restored()).toBe(big)
     end)
 
+    test.it("dump keeps integral float constants floats", function()
+        local f = load("return 2.0, 3, 1e15, 0.5")
+        local a, c, d, e = load(string.dump(f))()
+        test.expect(math.type(a)).toBe("float")
+        test.expect(a).toBe(2)
+        test.expect(math.type(c)).toBe("integer")
+        test.expect(math.type(d)).toBe("float")
+        test.expect(e).toBe(1 / 2)
+    end)
+
+    test.it("strip drops debug info and keeps behaviour", function()
+        local f = load("local t = {}\nfor i = 1, 4 do t[i] = i * i end\n" ..
+                       "return t[1] + t[4]")
+        local full, stripped = string.dump(f), string.dump(f, true)
+        test.expect(#stripped < #full).toBe(true)
+        test.expect(load(stripped)()).toBe(17)
+        test.expect(load(string.dump(load(stripped), true))()).toBe(17)
+    end)
+
+    test.it("stripped chunks share identical function bodies", function()
+        local src = "local fs = {}\n"
+        for i = 1, 6 do
+            src = src .. "fs[" .. i .. "] = function(a, b) " ..
+                  "local s = 0 for j = a, b do s = s + j * 3 end return s end\n"
+        end
+        src = src .. "fs[7] = function(a, b) return a - b end\nreturn fs"
+        local f = load(src)
+        local stripped = string.dump(f, true)
+        -- header flag byte 7: MLUA_BC_FLAG_PROTOREFS
+        test.expect(string.byte(stripped, 7)).toBe(1)
+        test.expect(string.byte(string.dump(f), 7)).toBe(0)
+        local fs = load(stripped)()
+        for i = 1, 6 do
+            test.expect(fs[i](1, 4)).toBe(30)
+        end
+        test.expect(fs[1] == fs[2]).toBe(false) -- closures stay distinct
+        test.expect(fs[7](9, 4)).toBe(5)
+        -- a body unlike any other is never shared
+        local one = string.dump(load("return function() return 1 end"), true)
+        test.expect(string.byte(one, 7)).toBe(0)
+    end)
+
     test.it("case mapping handles long strings", function()
         local big = string.rep("ab", 800) -- 1600 bytes > the old 1024 cap
         local up = string.upper(big)

@@ -30,21 +30,29 @@ MicroLua (`mlua`) is a tiny, reasonably complete Lua runtime. It is good for emb
 
 ## Memory benchmarks
 
-In a local macOS size build with similar build flags, MicroLua's compiler/parser-less runtime artifacts total 218 KiB (259 KiB with the parser), around 2.8x smaller than Lua 5.5.0's runtime artifacts at 612 KiB. Re-run `python3 bench/bench.py` to regenerate local comparison results.
+The [embedded optimization results](bench/optimization/RESULTS.md) compare
+heap peaks, retained roots, successful constrained-heap limits, runtime, and
+linked size against the preceding revision. The workloads cover table growth,
+iteration, retained coroutines, deleted keys, and compiled prototypes.
+
+Measured 2026-11-25 on macOS arm64: a release (`-Oz`) MicroLua library holds 106 KiB of code and constant data (84 KiB without the parser), against 172 KiB in Homebrew's Lua 5.5.1 `liblua` (built `-O2`, so not a like-for-like size build). Speed: 1.46x Lua 5.5 geomean over the `bench/workloads` suite, 1.38x with sealed libraries (`--seal`, where the library-heavy `mathlib` runs at 0.84x, faster than Lua), while peaking below Lua's heap on all 12 workloads; see [bench/RESULTS.md](bench/RESULTS.md). Re-run `python3 bench/bench.py` to regenerate local comparison results.
 
 `python3 bench/benchmarksgame/bench.py` compares MicroLua with Lua 5.5 on
 small standalone ports of relevant Lua examples, scaled down for local runs and
 adjusted to avoid unsupported MicroLua features such as metatables and generated
 `load`. Each row passed a byte-identical stdout correctness gate. Lua memory is
 exact peak Lua heap from a tracking `lua_newstate` allocator. MicroLua memory is
-exact constrained-heap high-water from a high-limit `--dump` run.
+exact constrained-heap high-water from a high-limit `--dump` run; the last
+column is the smallest `--memory-limit` the workload still completes correctly
+in (measured 2026-11-25). MicroLua peaks below Lua 5.5 on every bench and
+benchmarks-game workload, which `tests/memory_promise.py` enforces.
 
-| workload     | source example       | memory-pressure focus    | Lua exact peak | MicroLua exact peak | mlua/lua memory |
-| ------------ | -------------------- | ------------------------ | -------------: | ------------------: | --------------: |
-| binarytrees  | `binarytrees-lua-4`  | allocation churn         |       1.19 MiB |           546.1 KiB |           0.45x |
-| knucleotide  | `knucleotide-lua-2`  | substring table pressure |       76.9 KiB |            71.8 KiB |           0.93x |
-| revcomp      | `revcomp-lua-5`      | string builder pressure  |      115.4 KiB |           104.5 KiB |           0.91x |
-| spectralnorm | `spectralnorm-lua-1` | numeric arrays           |       25.9 KiB |            25.6 KiB |           0.99x |
+| workload     | source example       | memory-pressure focus    | Lua exact peak | MicroLua exact peak | mlua/lua memory | MicroLua smallest heap |
+| ------------ | -------------------- | ------------------------ | -------------: | ------------------: | --------------: | ---------------------: |
+| binarytrees  | `binarytrees-lua-4`  | allocation churn         |       1.19 MiB |           850.0 KiB |           0.70x |                425 KiB |
+| knucleotide  | `knucleotide-lua-2`  | substring table pressure |       76.9 KiB |            34.9 KiB |           0.45x |                 35 KiB |
+| revcomp      | `revcomp-lua-5`      | string builder pressure  |      115.4 KiB |            92.6 KiB |           0.80x |                 53 KiB |
+| spectralnorm | `spectralnorm-lua-1` | numeric arrays           |       25.9 KiB |            18.5 KiB |           0.71x |                 19 KiB |
 
 ### Limitations
 
@@ -81,12 +89,31 @@ ninja -C build-bytecode
 ```
 
 When `-Dcompiler=false`, `libmicrolua.a` omits the lexer and parser and exposes
-`MLuaLoadBytecode`/`MLuaDoBytecode` for embedded callers.
-MicroLua bytecode has a compatibility header, records endianness, serializes
-execution-critical fields with fixed widths, and stores numeric constants as
-canonical IEEE-754 binary64 values. A target may use a narrower native
-`MLUA_FLOAT`, with numeric values narrowed or widened at the bytecode boundary
-when the configured format supports it.
+`MLuaLoadBytecode`/`MLuaDoBytecode` for embedded callers, plus
+`MLuaLoadBytecodeInPlace`, which executes a chunk held in flash or ROM without
+copying its code or line maps into RAM.
+MicroLua bytecode (format v9) has a compatibility header and a compact,
+target-independent layout: every count, length and index is a varint, each
+distinct string is stored once per chunk, line maps are delta-coded from each
+function's first line, and most instructions use 1-byte short forms.
+`mlua -s -o` (or `string.dump(f, true)`) strips source names and line maps,
+and a stripped chunk stores identical function bodies once. Numeric constants are canonical IEEE-754
+binary64 values in the header's byte order; a target may use a narrower
+native `MLUA_FLOAT`, with values narrowed or widened at the bytecode boundary.
+A `.mlu` file is typically under half the size of the same program's stripped
+`luac` output.
+
+An embedder that bundles its own scripts can call `MLuaSealLibraries` after
+registering libraries (the CLI's `--seal`): every global defined at that point
+becomes read-only and every library table immutable (writes raise "attempt to
+modify a sealed library" / "attempt to assign to a sealed global"). Code
+compiled afterwards binds library names at compile time -- `math.abs` loads as
+a constant instead of two hash lookups -- and lowers hot calls (`math.abs`,
+`floor`, `ceil`, `sqrt`, two-argument `min`/`max`, `string.byte`, `string.len`)
+to an inline intrinsic that falls back to the real function for any operand it
+does not handle, so results are the library's exactly. Library-heavy loops run
+2-3x faster. Such bytecode records the requirement and only loads into sealed
+states.
 
 Embedders can use `MLuaNewConstrainedState` for caller-owned fixed storage or
 `MLuaNewVectorState` for callback allocation. Vector states reclaim dead
@@ -100,8 +127,10 @@ fixed-width type source, native float subtype/width, math hooks, and compiler
 support by providing one header. Size-sensitive ports can also disable
 `string.dump` (`MLUA_ENABLE_DUMP=0`) or `string.pack`/`packsize`/`unpack`
 (`MLUA_ENABLE_PACK=0`), enable GNU-C computed-goto dispatch
-(`MLUA_VM_COMPUTED_GOTO=1`), or turn on opcode profiling
-(`MLUA_PROFILE_OPS=1`) for diagnostics:
+(`MLUA_VM_COMPUTED_GOTO=1`), compile error messages as short codes
+(`MLUA_ERROR_CODES=1`, about 4 KB less; `MLuaSetErrorText` maps them back),
+opt into bounded-error fast `sqrt`/`exp`/`log` (`MLUA_FAST_MATH=1`, lossy), or
+turn on opcode profiling (`MLUA_PROFILE_OPS=1`) for diagnostics:
 
 ```sh
 meson setup build-board -Dport_header=path/to/my_board_mlua.h

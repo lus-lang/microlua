@@ -272,4 +272,105 @@ test.describe("fused locals shapes", function()
     end)
 end)
 
+test.describe("immediate-operand fast paths", function()
+    -- `x op <literal>` runs as one fused dispatch when x is an int; every
+    -- result must match the general path (operand in a variable).
+    local INT_MAX = 0x7FFFFFFF
+    local INT_MIN = -0x7FFFFFFF - 1
+    local xs = {0, 1, -1, 7, -7, 100, -100, 127, -128, 1000003,
+                INT_MAX, INT_MIN, INT_MAX - 3, INT_MIN + 3, 2.5, -0.5}
+    local function k(v) return v end -- defeats any constant folding
+
+    test.it("add/sub/mul with literals match the variable forms", function()
+        for _, x in ipairs(xs) do
+            test.expect(x + 1).toBe(x + k(1))
+            test.expect(x - 1).toBe(x - k(1))
+            test.expect(x + 127).toBe(x + k(127))
+            test.expect(x - 128).toBe(x - k(128))
+            test.expect(x + -128).toBe(x + k(-128))
+            test.expect(x * 3).toBe(x * k(3))
+            test.expect(x * -1).toBe(x * k(-1))
+            test.expect(x * 0).toBe(x * k(0))
+        end
+    end)
+
+    test.it("mod with literals matches, including the guarded divisors", function()
+        for _, x in ipairs(xs) do
+            test.expect(x % 97).toBe(x % k(97))
+            test.expect(x % -3).toBe(x % k(-3))
+            test.expect(x % 1).toBe(x % k(1))
+            test.expect(x % -1).toBe(x % k(-1))
+        end
+        test.expect(INT_MIN % -1).toBe(0)
+        local ok = pcall(function() return xs[2] % 0 end)
+        test.expect(ok).toBe(pcall(function() return xs[2] % k(0) end))
+    end)
+
+    test.it("compare-branch with literals matches", function()
+        for _, x in ipairs(xs) do
+            local a = (x < 2) and 1 or 0
+            local b = (x < k(2)) and 1 or 0
+            test.expect(a).toBe(b)
+            local branches = 0
+            if x <= -1 then branches = branches + 1 end
+            if x == 7 then branches = branches + 10 end
+            if x ~= 0 then branches = branches + 100 end
+            local expected = 0
+            if x <= k(-1) then expected = expected + 1 end
+            if x == k(7) then expected = expected + 10 end
+            if x ~= k(0) then expected = expected + 100 end
+            test.expect(branches).toBe(expected)
+        end
+    end)
+
+    test.it("non-int left operands take the general path", function()
+        test.expect(2.5 + 1).toBe(3.5)
+        test.expect(pcall(function() return "10" + 1 end)).toBeFalse()
+        local ok = pcall(function() local t = {} return t - 1 end)
+        test.expect(ok).toBeFalse()
+        test.expect(("a" == 1)).toBeFalse()
+        local s = "x"
+        test.expect(s ~= 1).toBeTrue()
+    end)
+
+    test.it("numeric for: fused variable assignment keeps loop semantics", function()
+        local seen = {}
+        for i = 10, 1, -3 do seen[#seen + 1] = i end
+        test.expect(table.concat(seen, ",")).toBe("10,7,4,1")
+        local n = 0
+        for i = 1, 0 do n = n + 1 end
+        test.expect(n).toBe(0)
+        -- the body may reassign its copy; the next step still counts on
+        local steps = 0
+        for i = 1, 5 do i = i * 100; steps = steps + 1 end
+        test.expect(steps).toBe(5)
+        -- each iteration captures a fresh variable
+        local fs = {}
+        for i = 1, 3 do fs[i] = function() return i end end
+        test.expect(fs[1]() + fs[2]() * 10 + fs[3]() * 100).toBe(321)
+        -- near the int limit
+        local last
+        for i = INT_MAX - 2, INT_MAX do last = i end
+        test.expect(last).toBe(INT_MAX)
+    end)
+
+    test.it("calls followed by result adjustment keep their arity", function()
+        local function none() end
+        local function three() return 1, 2, 3 end
+        local a, b = none()
+        test.expect(a).toBe(nil)
+        test.expect(b).toBe(nil)
+        local x = three()
+        test.expect(x).toBe(1)
+        local p, q, r, s2 = three()
+        test.expect(r).toBe(3)
+        test.expect(s2).toBe(nil)
+        test.expect(select("#", three())).toBe(3)
+        local t = {three(), three()}
+        test.expect(#t).toBe(4)
+        local u, v = string.byte("AB", 1, 2)
+        test.expect(u + v).toBe(131)
+    end)
+end)
+
 assert(test.run())

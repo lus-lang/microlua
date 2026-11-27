@@ -47,7 +47,17 @@ source text. On a PC:
 ./builddir/mlua -o script.mlu script.lua        # compile (optional)
 convbin --iformat bin --oformat 8xv --input script.mlu \
         --output SCRIPT.8xv --name SCRIPT --archive
+# or, without the CE toolchain installed:
+python3 platform/ti84ce/tools/make_appvar.py script.mlu SCRIPT SCRIPT.8xv
 ```
+
+Bytecode is format v9 (2026-11): `.mlu` appvars from earlier versions must
+be recompiled. The checked-in `runner/test/SMOKE.8xv` and
+`tools/fixtures/*.8xv` were rebuilt from `examples/` with `make_appvar.py`
+(about half their previous size). Archived appvars live in flash, so a port
+can also run them with `MLuaLoadBytecodeInPlace`, which leaves the code and
+line maps in the archive instead of copying them to RAM -- not yet wired
+into the CE runner (untested on hardware).
 
 Plain `.lua` source can be converted the same way for the full build, which
 compiles it on the calculator. `require("mod")` maps the module name to an

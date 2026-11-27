@@ -29,6 +29,17 @@ if compiler_enabled
         )
     endforeach
 
+    # Sealed libraries (MLuaSealLibraries): every suite must behave the same
+    # with compile-time library binding and intrinsics, plus the dedicated
+    # sealed-environment suite.
+    foreach t : interpreter_tests + ['test_sealed']
+        test('interp_sealed_' + t, mlua_exe,
+            args: ['--seal', t + '.lua'],
+            workdir: meson.current_source_dir() / 'interpreter',
+            suite: 'interpreter',
+        )
+    endforeach
+
     smoke_tests = [
         'test_concat',
         'test_coro',
@@ -112,6 +123,23 @@ libc_free_check = files('../tools/check_libc_free.py')
 
 test('libc_free_includes', python_prog,
     args: [libc_free_check],
+    suite: 'guard',
+)
+
+# The memory promise: below Lua 5.5's peak on every benchmark. The recorded
+# peaks are 64-bit Lua's and MicroLua's object sizes depend on the value
+# representation, so it runs on NaN-boxed builds only.
+if compiler_enabled and get_option('port') in ['default', 'generic64'] and \
+        get_option('port_header') == '' and cc.sizeof('void*') == 8
+    test('memory_promise', python_prog,
+        args: [files('memory_promise.py'), mlua_exe, meson.project_source_root()],
+        suite: 'memory',
+        timeout: 120,
+    )
+endif
+
+test('error_codes_table', python_prog,
+    args: [files('../tools/check_error_codes.py')],
     suite: 'guard',
 )
 

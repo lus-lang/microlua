@@ -56,6 +56,32 @@
 #ifndef MLUA_PARSE_MAX_DEPTH
 #define MLUA_PARSE_MAX_DEPTH 256
 #endif
+/* Largest finished function (code + constants + descriptors + line map,
+ * in bytes) the compiler repacks into a single heap object. Packing copies
+ * the parts once, so this bounds that transient copy on small heaps. */
+#ifndef MLUA_PROTO_PACK_LIMIT
+#define MLUA_PROTO_PACK_LIMIT 4096
+#endif
+
+/* MLUA_ENABLE_VERIFIER 0 drops the bytecode verifier (instruction, operand
+ * and stack-flow checks, ~5 KB of code): loaded chunks are then TRUSTED and
+ * malformed bytecode is undefined behavior -- only for firmware whose
+ * chunks come from the same toolchain (integrity-checked by the embedder).
+ * The container format is still validated. The compiler uses the verifier
+ * to compute stack depths, so this requires MLUA_ENABLE_COMPILER 0. */
+#ifndef MLUA_ENABLE_VERIFIER
+#define MLUA_ENABLE_VERIFIER 1
+#endif
+#if !MLUA_ENABLE_VERIFIER && MLUA_ENABLE_COMPILER
+#error "MLUA_ENABLE_VERIFIER 0 requires MLUA_ENABLE_COMPILER 0"
+#endif
+
+/* MLUA_LEX_CLASS_TABLE 1 classifies source bytes through a 128-byte table
+ * (one load) instead of range compares; 0 keeps the compares (smaller). */
+#ifndef MLUA_LEX_CLASS_TABLE
+#define MLUA_LEX_CLASS_TABLE 1
+#endif
+
 #ifndef MLUA_UNDUMP_MAX_DEPTH
 #define MLUA_UNDUMP_MAX_DEPTH MLUA_PARSE_MAX_DEPTH
 #endif
@@ -153,18 +179,65 @@
 #define MLUA_VM_INT_DIVMOD_FASTPATH 1
 #endif
 
+/* Integer % by a power of two without dividing (MLuaI32Mod). On by default
+ * only for cores without a hardware divider; the result is identical. */
+#ifndef MLUA_INT_MOD_POW2
+#if defined(__ez80__) || defined(__EZ80__) ||                                 \
+    (defined(__arm__) && !defined(__ARM_FEATURE_IDIV)) ||                     \
+    (defined(__riscv) && !defined(__riscv_div))
+#define MLUA_INT_MOD_POW2 1
+#else
+#define MLUA_INT_MOD_POW2 0
+#endif
+#endif
+
+/* Integer % by any other divisor without dividing: the remainder comes from
+ * two 32x32->64 multiplies by a per-state cached magic number (Lemire,
+ * Kaser & Kurz, "Faster Remainder by Direct Computation", 2019); a new
+ * divisor costs one 64-bit division to derive its magic. Off by default:
+ * with a hardware divider it cannot win, and on divider-less cores the two
+ * multiplies are library calls as well -- measure on the target first. */
+#ifndef MLUA_INT_MOD_MAGIC
+#define MLUA_INT_MOD_MAGIC 0
+#endif
+
+/* LOSSY opt-in: math.sqrt/exp/log become bounded approximations
+ * (MLuaFastMath.h: relative error <= 5e-6) built from binary32 bit tricks,
+ * for cores whose float math is software. Exact results (sqrt(81) == 9)
+ * are no longer guaranteed. */
+#ifndef MLUA_FAST_MATH
+#define MLUA_FAST_MATH 0
+#endif
+
+/* MLUA_ERROR_CODES 1 compiles every core error message as a short code
+ * ("E<n>", table in MLuaErrors.h) instead of its text: about 4 KB less
+ * image. pcall/error values and REPL output read "E<n>" unless the
+ * embedder installs MLuaSetErrorText (the REPL does, from MLuaErrors.h).
+ * Messages raised from Lua (error("...")) are unaffected. */
+#ifndef MLUA_ERROR_CODES
+#define MLUA_ERROR_CODES 0
+#endif
+
+/* Dynamic superinstructions: a few handlers peek at the opcode that
+ * follows and, for the compiler's common pairs, execute it in the same
+ * dispatch (LOADINT k + int arithmetic/compare-branch, numeric-for steps
+ * that assign the loop variable, returns into ADJUST). Bytecode and
+ * semantics are unchanged -- only the dispatch count drops. 0 compiles the
+ * peeks out for image size. */
+#ifndef MLUA_VM_PEEK_FUSION
+#define MLUA_VM_PEEK_FUSION 1
+#endif
+
 #ifndef MLUA_ALIGNMENT
 #define MLUA_ALIGNMENT 8
 #endif
 
-/* Alignment (and therefore padded size) of the per-object GC header. Object
- * ADDRESSES and spans always align to MLUA_ALIGNMENT — the tagging path
- * stores its 3 tag bits in the pointer's low bits and needs that. This knob
- * only sets where the payload starts (at sizeof(MLuaGCHeader)). A port whose
- * loads/stores tolerate payload fields at that offset may lower it: on a
- * target with byte alignment and 3-byte pointers the header packs from 16
- * down to 8 bytes, cutting every float/int box from 24 to 16 bytes. Ports
- * that need naturally-aligned payloads must leave the default. */
+/* Alignment of the per-object GC header (two 32-bit words, 8 bytes on
+ * every target; see MLuaValue.h). Object ADDRESSES and spans always align
+ * to MLUA_ALIGNMENT -- the tagging path stores its 3 tag bits in the
+ * pointer's low bits and needs that. This knob only sets where the payload
+ * starts (at sizeof(MLuaGCHeader)): ports with byte-aligned loads may set
+ * 1 (the TI-84 CE does); a value above 8 pads the header. */
 #ifndef MLUA_GC_HEADER_ALIGN
 #define MLUA_GC_HEADER_ALIGN MLUA_ALIGNMENT
 #endif
@@ -201,8 +274,11 @@
 #define MLUA_TABLE_NUM_ARRAYS 0
 #endif
 
+/* Maximum stack capacities. Stacks start small (MLUA_MAIN_*_SIZE below)
+ * and grow on demand, so these cost nothing until a program actually runs
+ * that deep: they are limits, not reservations. */
 #ifndef MLUA_DEFAULT_STACK_SIZE
-#define MLUA_DEFAULT_STACK_SIZE 256
+#define MLUA_DEFAULT_STACK_SIZE 4096
 #endif
 
 /* Locals arena size, historically welded to the eval-stack size. Separate
@@ -250,29 +326,116 @@
 #ifndef MLUA_GC_HEADROOM_DIV
 #define MLUA_GC_HEADROOM_DIV 4
 #endif
+/* ...capped at MLUA_GC_HEADROOM_MAX_PERCENT of live bytes, so a roomy arena
+ * never lets the heap grow past 2x live (Lua's own default pause) just
+ * because the space exists. Uncapped (0), the 16 MB host heap let
+ * string-churn programs peak at ~4 MB where Lua 5.5 peaks at 120-340 KB;
+ * at 100 every bench and benchmarks-game workload peaks below Lua 5.5's
+ * exact allocator peak (tests/memory_promise.py pins it), for 10-30% more
+ * time on the string-churn workloads than uncapped. */
+#ifndef MLUA_GC_HEADROOM_MAX_PERCENT
+#define MLUA_GC_HEADROOM_MAX_PERCENT 100
+#endif
+#ifndef MLUA_GC_HEADROOM_MIN
+#define MLUA_GC_HEADROOM_MIN MLUA_GC_GROWTH_FLOOR
+#endif
 
 #ifndef MLUA_DEFAULT_ARGS_SIZE
-#define MLUA_DEFAULT_ARGS_SIZE 64
+#define MLUA_DEFAULT_ARGS_SIZE 1024
 #endif
 
+/* Lua-to-Lua calls never recurse in C, so frame depth only costs heap */
 #ifndef MLUA_DEFAULT_FRAMES_SIZE
-#define MLUA_DEFAULT_FRAMES_SIZE 64
+#define MLUA_DEFAULT_FRAMES_SIZE 1000
 #endif
 
+/* Native recursion bound: nested C-boundary calls (pcall, library
+ * callbacks, coroutine resumes) each consume a RunVM C frame, and
+ * coroutines are cheap enough on the heap that nesting them could exhaust
+ * the native stack first. Ports with small C stacks lower this. */
+#ifndef MLUA_MAX_CCALLS
+#if defined(__SANITIZE_ADDRESS__)
+#define MLUA_ASAN_BUILD 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define MLUA_ASAN_BUILD 1
+#endif
+#endif
+#ifdef MLUA_ASAN_BUILD
+#define MLUA_MAX_CCALLS 40 /* sanitizer frames are many times larger */
+#elif MLUA_DEFAULT_FRAMES_SIZE < 200
+/* Small-stack ports: keep the nesting their frame limit always implied */
+#define MLUA_MAX_CCALLS MLUA_DEFAULT_FRAMES_SIZE
+#else
+#define MLUA_MAX_CCALLS 200
+#endif
+#endif
+
+/* The main thread's stacks start at these capacities and double on demand
+ * up to MLUA_DEFAULT_STACK_SIZE (+ _LOCALS_SIZE: one shared value stack,
+ * see MLUA_STACK_SLOTS_MAX) / _ARGS_SIZE / _FRAMES_SIZE, which are
+ * therefore maxima, not reservations. */
+#ifndef MLUA_MAIN_EVAL_SIZE
+#define MLUA_MAIN_EVAL_SIZE 32
+#endif
+
+#ifndef MLUA_MAIN_LOCALS_SIZE
+#define MLUA_MAIN_LOCALS_SIZE 32
+#endif
+
+#ifndef MLUA_MAIN_ARGS_SIZE
+#define MLUA_MAIN_ARGS_SIZE 16
+#endif
+
+#ifndef MLUA_MAIN_FRAMES_SIZE
+#define MLUA_MAIN_FRAMES_SIZE 8
+#endif
+
+/* Coroutine stacks start at these capacities and double on demand up to
+ * the matching MLUA_THREAD_*_MAX (by default the main thread's arenas), so
+ * a parked coroutine costs a few hundred bytes while a deep one still gets
+ * the main thread's limits. */
 #ifndef MLUA_THREAD_EVAL_SIZE
-#define MLUA_THREAD_EVAL_SIZE 64
+#define MLUA_THREAD_EVAL_SIZE 16
 #endif
 
 #ifndef MLUA_THREAD_LOCALS_SIZE
-#define MLUA_THREAD_LOCALS_SIZE 64
+#define MLUA_THREAD_LOCALS_SIZE 16
 #endif
 
 #ifndef MLUA_THREAD_ARGS_SIZE
-#define MLUA_THREAD_ARGS_SIZE 32
+#define MLUA_THREAD_ARGS_SIZE 8
 #endif
 
 #ifndef MLUA_THREAD_FRAMES_SIZE
-#define MLUA_THREAD_FRAMES_SIZE 16
+#define MLUA_THREAD_FRAMES_SIZE 4
+#endif
+
+#ifndef MLUA_THREAD_EVAL_MAX
+#define MLUA_THREAD_EVAL_MAX MLUA_DEFAULT_STACK_SIZE
+#endif
+
+#ifndef MLUA_THREAD_LOCALS_MAX
+#define MLUA_THREAD_LOCALS_MAX MLUA_DEFAULT_LOCALS_SIZE
+#endif
+
+#ifndef MLUA_THREAD_ARGS_MAX
+#define MLUA_THREAD_ARGS_MAX MLUA_DEFAULT_ARGS_SIZE
+#endif
+
+/* Each thread's locals and operands share ONE value stack: a frame is
+ * [function][locals][operands], so a Lua call's arguments already sit in
+ * the callee's first local slots (no copy). The EVAL and LOCALS knobs above
+ * size the two shares of it; their sums are what is allocated / allowed. */
+#define MLUA_STACK_SLOTS_MAX (MLUA_DEFAULT_STACK_SIZE + MLUA_DEFAULT_LOCALS_SIZE)
+#define MLUA_MAIN_STACK_SLOTS (MLUA_MAIN_EVAL_SIZE + MLUA_MAIN_LOCALS_SIZE)
+#define MLUA_THREAD_STACK_SLOTS                                                \
+  (MLUA_THREAD_EVAL_SIZE + MLUA_THREAD_LOCALS_SIZE)
+#define MLUA_THREAD_STACK_SLOTS_MAX                                            \
+  (MLUA_THREAD_EVAL_MAX + MLUA_THREAD_LOCALS_MAX)
+
+#ifndef MLUA_THREAD_FRAMES_MAX
+#define MLUA_THREAD_FRAMES_MAX MLUA_DEFAULT_FRAMES_SIZE
 #endif
 
 #ifndef MLUA_DEFAULT_GC_THRESHOLD_PERCENT
@@ -337,7 +500,11 @@
  * chunks whose section counts exceed it. Ports whose arenas and functions
  * fit 16 bits can set U16 to shrink every frame and prototype. */
 #ifndef MLUA_IDX_T
+#if MLUA_PTR_SIZE == 8
+#define MLUA_IDX_T U32 /* 64-bit hosts: halves every frame/proto counter */
+#else
 #define MLUA_IDX_T Size
+#endif
 #endif
 #define MLUA_IDX_MAX ((Size)(MLUA_IDX_T)-1)
 
@@ -348,16 +515,18 @@
  * loader skips the (still present) line-map section of bytecode chunks.
  * Runtime errors then report no line number and stack traces print `?`.
  *
- * MLUA_LINE_T narrows the in-RAM line-map entry fields (each entry is one
- * PC plus one line of this type). The serialized format is fixed-width U32
- * either way; emit and load saturate at MLUA_LINE_MAX, so functions whose
- * code or line numbers outgrow a narrow type keep the map prefix and report
- * the last recorded line beyond it. */
+ * MLUA_LINE_T bounds line-map PCs/lines and stores LineDefined (at most
+ * U32). Map pairs are delta-coded varints, identical in RAM and in
+ * bytecode; emit saturates at MLUA_LINE_MAX, so functions whose code or
+ * line numbers outgrow a narrow type keep the map prefix and report the
+ * last recorded line beyond it, and the loader rejects maps past it. */
 #ifndef MLUA_ENABLE_LINEINFO
 #define MLUA_ENABLE_LINEINFO 1
 #endif
 #ifndef MLUA_LINE_T
-#define MLUA_LINE_T Size
+/* U32 everywhere: the serialized format is U32, and the line map's 32-bit
+ * wrapping zigzag deltas need MLUA_LINE_MAX <= 0xFFFFFFFF */
+#define MLUA_LINE_T U32
 #endif
 #define MLUA_LINE_MAX ((Size)(MLUA_LINE_T)-1)
 

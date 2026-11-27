@@ -121,26 +121,98 @@ TEST(Coro_InvalidNativeCounts) {
   ASSERT_EQ(L->EvalTop, top);
 }
 
+/* Fill the main eval stack to its configured maximum (it grows on demand,
+ * so "no room" means the limit, not the current capacity). Returns the
+ * previous top for restoring. */
+static Size FillEvalToMax(MLuaState *L) {
+  Size top = L->EvalTop;
+  while (L->EvalTop < MLUA_STACK_SLOTS_MAX) {
+    MLuaPush(L, MLUA_NIL);
+  }
+  return top;
+}
+
 TEST(Coro_ResultCapacityIsAtomic) {
   MLuaState *L = NewState();
   Size nres = 99;
   MLuaValue co;
   Size top;
-  Size cap;
+  Size full;
   Size oldResults;
   const char *src = "co = coroutine.create(function() return 1, 2 end)";
   ASSERT_NE(L, NULL);
   ASSERT_EQ(MLuaDoString(L, src, StrLen(src), "t"), MLUA_OK);
   co = MLuaGetGlobal(L, "co");
-  top = L->EvalTop;
-  cap = L->EvalStackSize;
+  top = FillEvalToMax(L); /* no room for either returned value */
+  full = L->EvalTop;
   oldResults = L->LastCallResults;
-  L->EvalStackSize = top; /* no room for either returned value */
   ASSERT_EQ(MLuaThreadResume(L, co, NULL, 0, &nres), MLUA_ERRRUN);
   ASSERT_EQ(nres, 0);
-  ASSERT_EQ(L->EvalTop, top);
+  ASSERT_EQ(L->EvalTop, full);
   ASSERT_EQ(L->LastCallResults, oldResults);
-  L->EvalStackSize = cap;
+  L->EvalTop = top;
+}
+
+TEST(Coro_DeadContextReclaimed) {
+  MLuaState *L = NewState();
+  MLuaMemoryStats before, after;
+  MLuaThread *th;
+  const char *start =
+      "co=coroutine.create(function() "
+      "local t={41}; escaped=function() return t[1]+1 end; "
+      "coroutine.yield(); return escaped end); "
+      "assert(coroutine.resume(co))";
+  const char *finish = "assert(coroutine.close(co)); result=escaped()";
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaDoString(L, start, StrLen(start), "retain-coro"), MLUA_OK);
+  MLuaGCCollect(L);
+  MLuaGetMemoryStats(L, &before);
+  ASSERT(RunAndCheckInt(L, finish, 42));
+  MLuaGCCollect(L);
+  MLuaGetMemoryStats(L, &after);
+  th = MLUA_THREAD((MLuaGCHeader *)GetPtr(MLuaGetGlobal(L, "co")));
+  ASSERT_EQ(th->Status, THREAD_DEAD);
+  ASSERT_EQ(th->Ctx.EvalStack, NULL);
+  ASSERT_EQ(th->Ctx.Args, NULL);
+  ASSERT_EQ(th->Ctx.Frames, NULL);
+  ASSERT(after.HeapUsed < before.HeapUsed);
+  ASSERT(RunAndCheckInt(L, "assert(coroutine.close(co)); result=escaped()", 42));
+}
+
+TEST(Coro_ResultOverflowClosesUpvalues) {
+  MLuaState *L = NewState();
+  Size nres, top;
+  MLuaValue co;
+  const char *src =
+      "co=coroutine.create(function() local n=42; "
+      "escaped=function() return n end; coroutine.yield(1,2) end)";
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaDoString(L, src, StrLen(src), "overflow-coro"), MLUA_OK);
+  co = MLuaGetGlobal(L, "co");
+  top = FillEvalToMax(L);
+  ASSERT_EQ(MLuaThreadResume(L, co, NULL, 0, &nres), MLUA_ERRRUN);
+  L->EvalTop = top;
+  MLuaGCCollect(L);
+  ASSERT(RunAndCheckInt(L, "result=escaped()", 42));
+}
+
+static int SnapshotReserved(MLuaState *L) {
+  MLuaMemoryStats stats;
+  MLuaGetMemoryStats(L, &stats);
+  MLuaPush(L, MLuaMakeInt(L, (I32)stats.ExecReservedBytes));
+  return 1;
+}
+
+TEST(Coro_MemoryStatsKeepMainReservation) {
+  MLuaState *L = NewState();
+  MLuaMemoryStats stats;
+  ASSERT_NE(L, NULL);
+  MLuaRegisterGlobal(L, "snapshot_reserved", SnapshotReserved);
+  MLuaGetMemoryStats(L, &stats);
+  ASSERT(RunAndCheckInt(L,
+      "local co=coroutine.create(function() return snapshot_reserved() end); "
+      "local ok,n=coroutine.resume(co); assert(ok); result=n",
+      (I32)stats.ExecReservedBytes));
 }
 
 TEST(Coro_StatusTransitions) {
@@ -207,6 +279,49 @@ TEST(GC_TableChurnReclaimed) {
                         "result = total\n",
                         /* sum of (i + i+2) for i=1..2000 */
                         2 * (2000 * 2001 / 2) + 2 * 2000));
+}
+
+/* A sealed state through real collections: the sealed-name table is a GC
+ * root that moves, and the globals table rehashes as new globals arrive --
+ * the write guard must survive both, and the compile-time bound library
+ * functions keep working. */
+TEST(GC_SealedStateSurvivesCompaction) {
+  MLuaState *L = NewState();
+  U32 cycles;
+  ASSERT_NE(L, NULL);
+  ASSERT_EQ(MLuaSealLibraries(L), MLUA_OK);
+  cycles = L->GCCycleCount;
+
+  {
+    const char *src =
+                        "local s = 0\n"
+                        "for i = 1, 3000 do\n"
+                        "  local t = { tostring(i), i }\n"
+                        "  _ENV_g = t\n"
+                        "  s = s + math.abs(-t[2]) % 7 + string.len(t[1])\n"
+                        "end\n"
+                        "for i = 1, 200 do\n" /* grow (rehash) the globals */
+                        "  load('gx' .. i .. ' = ' .. i)()\n"
+                        "end\n"
+                        "assert(not pcall(function() math.abs = nil end))\n"
+                        "assert(not pcall(function() tostring = nil end))\n"
+                        "assert(not pcall(load('string = 1')))\n"
+                        "result = s + gx200\n";
+    MLuaStatus st = MLuaDoString(L, src, StrLen(src), "sealed-gc");
+    ASSERT_EQ(st, MLUA_OK);
+  }
+  ASSERT(L->GCCycleCount > cycles); /* collections really happened */
+  {
+    MLuaValue v = MLuaGetGlobal(L, "result");
+    I32 expect = 200;
+    I32 i;
+    for (i = 1; i <= 3000; i++) {
+      I32 digits = i >= 1000 ? 4 : i >= 100 ? 3 : i >= 10 ? 2 : 1;
+      expect += i % 7 + digits;
+    }
+    ASSERT(IsInt(v));
+    ASSERT_EQ(GetInt(v), expect);
+  }
 }
 
 TEST(GC_ClosureChurnSurvivesCompaction) {
@@ -411,10 +526,15 @@ TEST(GC_HeadroomPacing) {
     ASSERT_NE(L, NULL);
     MLuaOpenLibs(L);
     ASSERT(RunAndCheckInt(L, churn, 4000));
-#if MLUA_GC_HEADROOM_DIV
+#if MLUA_GC_HEADROOM_DIV && MLUA_GC_HEADROOM_MAX_PERCENT
     /* ~4 MB of transient allocation through a 1 MB heap: the headroom
-     * allowance (~250 KB/cycle at DIV=4) bounds collections to ~20;
-     * classic live-growth pacing (~3 KB/cycle here) needed hundreds. */
+     * allowance is capped relative to LIVE bytes, so the heap does not
+     * balloon toward the arena size just because it is free (the
+     * uncapped allowance peaked at ~250 KB here; live is ~20 KB) */
+    ASSERT(L->HeapPeak < 96 * 1024);
+#elif MLUA_GC_HEADROOM_DIV
+    /* uncapped: the free-space allowance (~250 KB/cycle at DIV=4) bounds
+     * collections to ~20 */
     ASSERT(L->GCCycleCount < 50);
 #endif
     ASSERT(L->GCCycleCount > 0);
@@ -455,6 +575,104 @@ TEST(GC_CollectInsideRunningCoroutine) {
   ASSERT(L->GCCycleCount > 0); /* the loop must actually have collected */
 }
 
+
+/*
+ * Open upvalues alias a coroutine's Locals buffer, which compaction moves.
+ * The collector used to rebase them while walking upvalue chains it had
+ * already half-remapped to post-move addresses (the running coroutine's
+ * list head was remapped first; parked threads' chains could be remapped
+ * by an earlier upvalue object in the heap walk), reading unpopulated
+ * memory: upvalues silently pointed at garbage, depending on GC timing.
+ * Sweep a range of heap sizes so collections land at many phases, with
+ * both a RUNNING coroutine holding open upvalues and PARKED ones (plus a
+ * coroutine deep enough to grow its stacks).
+ */
+TEST(GC_OpenUpvaluesFollowMovingCoroutineLocals) {
+  const char *src =
+      "local function worker(base)\n"
+      "  local a, b, c = base, base + 1, base + 2\n"
+      "  local fa = function() return a end\n"
+      "  local fb = function() return b end\n"
+      "  local fc = function() return c end\n"
+      "  local junk = {}\n"
+      "  for i = 1, 600 do\n"
+      "    junk[(i - 1) % 40 + 1] = {i, tostring(i)}\n"
+      "    if fa() + fb() + fc() ~= 3 * base + 3 then error('corrupt') end\n"
+      "    if i % 150 == 0 then coroutine.yield(fa()) end\n"
+      "  end\n"
+      "  return fa() + fb() + fc()\n"
+      "end\n"
+      "local function deep(n, base)\n"
+      "  local mine = n + base\n"
+      "  local get = function() return mine end\n"
+      "  if n > 0 then return deep(n - 1, base) + get() - mine end\n"
+      "  return worker(base)\n"
+      "end\n"
+      "local pre = {}\n"
+      "for i = 1, 100 do pre[i] = {i} end\n"
+      "local cos = {}\n"
+      "for k = 1, 4 do cos[k] = coroutine.create(deep) end\n"
+      "pre = nil\n"
+      "local total, live = 0, 4\n"
+      "local first = true\n"
+      "while live > 0 do\n"
+      "  live = 0\n"
+      "  for k = 1, 4 do\n"
+      "    if coroutine.status(cos[k]) ~= 'dead' then\n"
+      "      local ok, v\n"
+      "      if first then ok, v = coroutine.resume(cos[k], 30, k * 10)\n"
+      "      else ok, v = coroutine.resume(cos[k]) end\n"
+      "      if not ok then error(v) end\n"
+      "      if coroutine.status(cos[k]) == 'dead' then total = total + v end\n"
+      "      live = live + 1\n"
+      "    end\n"
+      "  end\n"
+      "  first = false\n"
+      "end\n"
+      "result = total\n";
+  Size kb;
+  /* sum over k of (3 * 10k + 3) */
+  for (kb = 64; kb <= 256; kb += 8) {
+    MLuaState *L = MLuaStateInit(RoomyHeap, kb * 1024);
+    ASSERT_NE(L, NULL);
+    MLuaOpenLibs(L);
+    ASSERT(RunAndCheckInt(L, src, 312));
+    ASSERT(L->GCCycleCount > 0);
+  }
+}
+
+
+/* The same hazard on the MAIN thread, whose stacks are heap buffers that
+ * grow and move too: deep recursion grows its locals while every level
+ * holds an open upvalue, and garbage churn forces collections that slide
+ * the buffer under them. */
+TEST(GC_OpenUpvaluesFollowMovingMainLocals) {
+  const char *src =
+      "local function deep(n)\n"
+      "  local mine = n * 3\n"
+      "  local get = function() return mine end\n"
+      "  local junk = {}\n"
+      "  for i = 1, 6 do junk[i] = {i, tostring(n * i)} end\n"
+      "  if n > 0 then\n"
+      "    local below = deep(n - 1)\n"
+      "    if get() ~= n * 3 then error('corrupt at ' .. n) end\n"
+      "    mine = mine + 1\n"
+      "    return below + get()\n"
+      "  end\n"
+      "  return get()\n"
+      "end\n"
+      "result = deep(45)\n";
+  Size kb;
+  /* sum_{n=1..45} (3n + 1) */
+  for (kb = 40; kb <= 200; kb += 8) {
+    MLuaState *L = MLuaStateInit(RoomyHeap, kb * 1024);
+    ASSERT_NE(L, NULL);
+    MLuaOpenLibs(L);
+    ASSERT(RunAndCheckInt(L, src, 3150));
+    ASSERT(L->GCCycleCount > 0);
+  }
+}
+
 /* ========================================================================== */
 /* Main                                                                       */
 /* ========================================================================== */
@@ -468,10 +686,14 @@ int main(void) {
   RUN_TEST(Coro_ResumeNonThread);
   RUN_TEST(Coro_InvalidNativeCounts);
   RUN_TEST(Coro_ResultCapacityIsAtomic);
+  RUN_TEST(Coro_DeadContextReclaimed);
+  RUN_TEST(Coro_ResultOverflowClosesUpvalues);
+  RUN_TEST(Coro_MemoryStatsKeepMainReservation);
   RUN_TEST(Coro_StatusTransitions);
   RUN_TEST(VM_FrameOverflow);
   RUN_TEST(GC_StringChurnReclaimed);
   RUN_TEST(GC_TableChurnReclaimed);
+  RUN_TEST(GC_SealedStateSurvivesCompaction);
   RUN_TEST(GC_ClosureChurnSurvivesCompaction);
   RUN_TEST(GC_ClosedUpvalueSurvivesCompaction);
   RUN_TEST(GC_SuspendedCoroutineSurvivesCompaction);
@@ -479,6 +701,8 @@ int main(void) {
   RUN_TEST(GC_HeapShrinksAfterChurn);
   RUN_TEST(GC_NoClearAllocSurvivesCompaction);
   RUN_TEST(GC_InternSurvivesResizeOOM);
+  RUN_TEST(GC_OpenUpvaluesFollowMovingCoroutineLocals);
+  RUN_TEST(GC_OpenUpvaluesFollowMovingMainLocals);
   RUN_TEST(GC_HeadroomPacing);
   RUN_TEST(GC_CollectInsideRunningCoroutine);
 

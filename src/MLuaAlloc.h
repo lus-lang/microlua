@@ -201,21 +201,34 @@ void MLuaVectorSweep(MLuaState *L);
 typedef struct MLuaFrame {
   MLuaValue Func;     /* The Lua closure being executed */
   MLuaIdx PC;         /* Saved bytecode offset: resume point / return point */
-  MLuaIdx LocalsBase; /* This frame's base in the Locals array */
-  MLuaIdx EvalBase;   /* EvalStack height at entry; results land here */
+  MLuaIdx LocalsBase; /* This frame's first local (on the value stack); its
+                         function sits at LocalsBase - 1, where the
+                         results land */
   MLuaIdx ArgsBase;   /* This frame's argument window start in Args */
   MLuaIdx ArgsCount;  /* Argument count (drives OP_VARARG / MLuaGetArg) */
+  U8 Want;            /* Results the caller wants (CALL0/CALL1), or
+                         MLUA_WANT_ALL: the return normalizes to it */
 } MLuaFrame;
+
+#define MLUA_WANT_ALL 0xFF
 
 /* Frame fields must be able to index every arena slot and code offset; the
  * emitter and loader enforce the code bound, these enforce the arenas'. */
-MLUA_STATIC_ASSERT(MLUA_DEFAULT_STACK_SIZE <= MLUA_IDX_MAX &&
+MLUA_STATIC_ASSERT(MLUA_STACK_SLOTS_MAX <= MLUA_IDX_MAX &&
                        MLUA_DEFAULT_ARGS_SIZE <= MLUA_IDX_MAX &&
                        MLUA_DEFAULT_FRAMES_SIZE <= MLUA_IDX_MAX &&
-                       MLUA_THREAD_EVAL_SIZE <= MLUA_IDX_MAX &&
-                       MLUA_THREAD_LOCALS_SIZE <= MLUA_IDX_MAX &&
-                       MLUA_THREAD_ARGS_SIZE <= MLUA_IDX_MAX &&
-                       MLUA_THREAD_FRAMES_SIZE <= MLUA_IDX_MAX,
+                       MLUA_THREAD_STACK_SLOTS_MAX <= MLUA_IDX_MAX &&
+                       MLUA_THREAD_ARGS_MAX <= MLUA_IDX_MAX &&
+                       MLUA_THREAD_FRAMES_MAX <= MLUA_IDX_MAX &&
+                       MLUA_THREAD_EVAL_SIZE >= 2 &&
+                       MLUA_THREAD_STACK_SLOTS <= MLUA_THREAD_STACK_SLOTS_MAX &&
+                       MLUA_THREAD_ARGS_SIZE <= MLUA_THREAD_ARGS_MAX &&
+                       MLUA_THREAD_FRAMES_SIZE <= MLUA_THREAD_FRAMES_MAX &&
+                       MLUA_MAIN_EVAL_SIZE >= 2 &&
+                       MLUA_MAIN_STACK_SLOTS <= MLUA_STACK_SLOTS_MAX &&
+                       MLUA_MAIN_ARGS_SIZE <= MLUA_DEFAULT_ARGS_SIZE &&
+                       MLUA_MAIN_FRAMES_SIZE <= MLUA_DEFAULT_FRAMES_SIZE &&
+                       MLUA_MAIN_FRAMES_SIZE >= 1,
                    "arena sizes must fit MLuaIdx (MLUA_IDX_T too narrow)");
 
 /*
@@ -224,26 +237,25 @@ MLUA_STATIC_ASSERT(MLUA_DEFAULT_STACK_SIZE <= MLUA_IDX_MAX &&
  * MLuaState.MainCtx while a coroutine runs; each coroutine owns one.
  */
 typedef struct MLuaExecCtx {
-  MLuaValue *EvalStack;
-  Size EvalStackSize;
-  Size EvalTop;
-
-  MLuaValue *Locals;
-  Size LocalsSize;
-  Size LocalsBase;
-  Size LocalsTop;
-
+  /* Counters are MLuaIdx: every arena size is bounded by MLUA_IDX_MAX (see
+   * the static assert above), and a coroutine keeps one of these alive. */
+  MLuaValue *EvalStack; /* locals and operands (one value stack) */
   MLuaValue *Args;
-  Size ArgsSize;
-  Size ArgsBase;
-  Size ArgsTop;
-  Size ArgsCount;
-
   MLuaFrame *Frames;
-  Size FrameCap;
-  Size FrameTop;
-
   struct MLuaUpvalue *OpenUpvalues;
+
+  MLuaIdx EvalStackSize;
+  MLuaIdx EvalTop;
+
+  MLuaIdx LocalsBase;
+
+  MLuaIdx ArgsSize;
+  MLuaIdx ArgsBase;
+  MLuaIdx ArgsTop;
+  MLuaIdx ArgsCount;
+
+  MLuaIdx FrameCap;
+  MLuaIdx FrameTop;
 } MLuaExecCtx;
 
 /* ========================================================================== */
@@ -278,6 +290,7 @@ struct MLuaState {
   /* GC State */
   U8 GCPhase;                  /* Current GC phase */
   U8 GCEnabled;                /* Is GC enabled? */
+  Bool GCSawThread;            /* Mark phase scanned a parked coroutine */
   Bool GCPending;              /* Threshold crossed: collect at the next VM
                                   safepoint (allocations never move objects
                                   out from under running C code) */
@@ -287,19 +300,24 @@ struct MLuaState {
   struct MLuaGCRef *GCRefHead; /* Head of C-side GCRef list */
   U32 GCCycleCount;            /* Completed collections; lets callers detect
                                   that a GC ran across a call boundary */
+  U32 MoveEpoch;               /* Bumped whenever objects or the running
+                                  coroutine's stacks may have moved (any
+                                  collection, any coroutine stack growth):
+                                  cached raw pointers must be re-derived */
+#if MLUA_INT_MOD_MAGIC
+  U32 ModDivisor; /* |d| of the last non-power-of-two integer %, 0 = none */
+  U64 ModMagic;   /* its fastmod multiplier, 2^64 / ModDivisor rounded up */
+#endif
 
-  /* Expression/Operand Stack */
-  MLuaValue *EvalStack; /* Evaluation stack base */
-  Size EvalStackSize;   /* Evaluation stack capacity */
-  Size EvalTop;         /* Current evaluation stack top index */
-
-  /* Locals Array (per-frame local variables) */
-  MLuaValue *Locals; /* Locals array base */
-  Size LocalsSize;   /* Locals array capacity */
-  Size LocalsBase;   /* Current frame's base index in Locals */
-  Size LocalsTop;    /* First free slot above the current frame; new frames
-                        (including C-boundary calls like pcall/require) start
-                        here, and the GC marks Locals[0..LocalsTop) */
+  /* The value stack: every frame's locals AND operands. A Lua frame is
+     [function][locals 0..NumLocals)[operands...]: LocalsBase indexes the
+     first local (the function sits just below it), and a call's arguments
+     become the callee's first locals in place. Everything live lies below
+     EvalTop, which is all the GC marks. */
+  MLuaValue *EvalStack; /* Stack base (growable heap buffer) */
+  Size EvalStackSize;   /* Capacity */
+  Size EvalTop;         /* First free slot */
+  Size LocalsBase;      /* Current frame's first local slot */
 
   /* Arguments Array: stacked per-frame windows. The current frame's window
      is [ArgsBase, ArgsBase+ArgsCount); ArgsTop is the first free slot. */
@@ -315,7 +333,7 @@ struct MLuaState {
   Size LastCallResults;
 
   /* Call Frames (frame-iterative dispatch; also drives stack traces) */
-  MLuaFrame *Frames; /* Frame array (fixed allocation at state init) */
+  MLuaFrame *Frames; /* Frame array (heap buffer; grows on demand) */
   Size FrameCap;     /* Capacity */
   Size FrameTop;     /* Current depth */
 
@@ -335,6 +353,11 @@ struct MLuaState {
   /* Globals */
   MLuaValue Registry; /* Registry table */
   MLuaValue Globals;  /* Global environment (_G) */
+  MLuaValue SealedNames;
+#if MLUA_ERROR_CODES
+  const char *(*ErrorTextFunc)(unsigned code); /* MLuaSetErrorText */
+#endif /* MLuaSealLibraries: every global name sealed,
+                            mapped to its value; nil = not sealed */
 
   /* Light C Functions */
   void **LightFuncs;   /* Array of registered C function pointers */

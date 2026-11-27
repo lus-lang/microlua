@@ -121,6 +121,15 @@ MLuaStatus MLuaLoadBytecode(MLuaState *L, const char *data, Size len,
                             const char *name);
 
 /*
+ * Like MLuaLoadBytecode, but execute in place: the code and line maps of
+ * every loaded function stay in `data` instead of being copied to the heap
+ * (see MLuaUndumpInPlace). `data` must remain mapped and unchanged for as
+ * long as the functions can run -- typically a chunk in flash or ROM.
+ */
+MLuaStatus MLuaLoadBytecodeInPlace(MLuaState *L, const char *data, Size len,
+                                   const char *name);
+
+/*
  * Load a buffer by inspecting its magic. Bytecode is always accepted; source
  * text requires MLUA_ENABLE_COMPILER.
  */
@@ -206,6 +215,24 @@ typedef struct {
  * The entries array must be terminated with {NULL, NULL}.
  */
 void MLuaRegisterLib(MLuaState *L, MLuaValue lib, const MLuaLibEntry *entries);
+
+/*
+ * Seal the environment (see MLuaVM.c): the globals defined now become
+ * read-only, library tables immutable, and later compiles bind them at
+ * compile time. Call after registering libraries, before loading code.
+ */
+MLuaStatus MLuaSealLibraries(MLuaState *L);
+Bool MLuaIsSealed(MLuaState *L);
+
+/*
+ * Error text (MLUA_ERROR_CODES builds raise coded messages, see MLuaCore.h):
+ * install a code -> text lookup (NULL text = unknown code), read a raised
+ * message as text, or make it a Lua string. In text builds the hook is
+ * ignored and the message is returned as is.
+ */
+void MLuaSetErrorText(MLuaState *L, const char *(*func)(unsigned code));
+const char *MLuaErrorText(MLuaState *L, const char *msg);
+MLuaValue MLuaErrorString(MLuaState *L, const char *msg);
 
 /* ========================================================================== */
 /* I/O Configuration                                                          */

@@ -175,7 +175,7 @@ static int TableConcat(MLuaState *L) {
   return 1;
 
 too_large:
-  L->ErrorMsg = "string too long";
+  L->ErrorMsg = MLUA_E(39, "string too long");
   return -1;
 }
 
@@ -191,7 +191,13 @@ static int TableInsert(MLuaState *L) {
   if (top == 2) {
     /* Insert at end: table.insert(t, value) */
     MLuaValue value = MLuaGetStack(L, 2);
-    MLuaTableSet(L, tbl, MakeInt((I32)(len + 1)), value);
+    L->ErrorMsg = NULL;
+    if (!MLuaTableSet(L, tbl, MakeInt((I32)(len + 1)), value)) {
+      if (!L->ErrorMsg) {
+        L->ErrorMsg = MLUA_E(155, "bad argument #1 to 'insert' (table expected)");
+      }
+      return -1;
+    }
   } else if (top >= 3) {
     /* Insert at position: table.insert(t, pos, value) */
     MLuaValue posv = MLuaGetStack(L, 2);
@@ -200,14 +206,14 @@ static int TableInsert(MLuaState *L) {
     Size i;
 
     if (!IsInt(posv)) {
-      L->ErrorMsg = "bad argument #2 to 'insert' (number expected)";
+      L->ErrorMsg = MLUA_E(156, "bad argument #2 to 'insert' (number expected)");
       return -1;
     }
     /* Position must land inside the sequence or exactly one past its end;
        anything else would create a hole. (Also guards the loop below from
        an unsigned underflow when pos < 1.) */
     if (MLuaGetIntVal(posv) < 1 || (Size)MLuaGetIntVal(posv) > len + 1) {
-      L->ErrorMsg = "bad argument #2 to 'insert' (position out of bounds)";
+      L->ErrorMsg = MLUA_E(157, "bad argument #2 to 'insert' (position out of bounds)");
       return -1;
     }
     pos = (Size)MLuaGetIntVal(posv);
@@ -218,7 +224,7 @@ static int TableInsert(MLuaState *L) {
       if (L->ErrorMsg) {
         return -1;
       }
-      L->ErrorMsg = "bad argument #1 to 'insert' (table expected)";
+      L->ErrorMsg = MLUA_E(155, "bad argument #1 to 'insert' (table expected)");
       return -1;
     }
     UNUSED(i);
@@ -237,13 +243,22 @@ static int TablePack(MLuaState *L) {
   int i;
   MLuaValue key;
 
+  if (IsNil(tbl)) {
+    L->ErrorMsg = MLUA_E(4, "out of memory");
+    return -1;
+  }
+  L->ErrorMsg = NULL;
   for (i = 1; i <= top; i++) {
-    MLuaTableSet(L, tbl, MakeInt((I32)i), MLuaGetStack(L, i));
+    if (!MLuaTableSet(L, tbl, MakeInt((I32)i), MLuaGetStack(L, i))) {
+      return -1; /* ErrorMsg set by the store */
+    }
   }
 
-  /* Set 'n' field */
+  /* Set 'n' field ("n" is a short string: never allocates) */
   key = MLuaStringNew(L, "n", 1);
-  MLuaTableSet(L, tbl, key, MakeInt((I32)top));
+  if (!MLuaTableSet(L, tbl, key, MakeInt((I32)top))) {
+    return -1;
+  }
 
   MLuaPush(L, tbl);
   return 1;
@@ -364,7 +379,11 @@ static Bool TableSortCompare(MLuaState *L, TableSortContext *ctx, MLuaValue a,
     MLuaPopGCRef(L, &aref);
     return IsTruthy(result);
   } else {
-    /* Default: Lua's '<' (numbers numerically, strings lexicographically) */
+    /* Default: Lua's '<' (numbers numerically, strings lexicographically).
+     * Inline ints -- the common array of numbers -- compare directly. */
+    if (MLuaBothInlineInt(a, b)) {
+      return GetInt(a) < GetInt(b);
+    }
     return MLuaCompare(L, OP_LT, a, b);
   }
 }
@@ -538,6 +557,9 @@ static int TableSort(MLuaState *L) {
 static int TableForwardF(MLuaState *L) {
   MLuaValue tbl = MLuaGetStack(L, 1);
   MLuaValue forward = MLuaGetStack(L, 2);
+  if (!MLuaTableGuard(L, tbl, MLUA_NIL)) {
+    return -1; /* a sealed library's delegation is fixed too */
+  }
   MLuaTableSetForward(tbl, forward);
   return 0;
 }
@@ -574,7 +596,7 @@ static int TableMaxn(MLuaState *L) {
       maxn = (double)(i + 1);
     }
   }
-  for (i = 0; i < th->NodeCapacity; i++) {
+  for (i = 0; i < MLuaTableNodeCap(th); i++) {
     if (!IsNil(nodes[i].Key) && !IsNil(nodes[i].Value)) {
       MLuaValue k = nodes[i].Key;
       if (IsInt(k)) {

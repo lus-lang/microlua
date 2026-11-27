@@ -54,6 +54,8 @@ typedef struct MLuaThread {
      (stays reserved while suspended; released on the next resume) */
   Size XferBase;
   Size XferCount;
+  U8 ResumeWant; /* results the yielding call wants (CALL0/CALL1), or
+                    MLUA_WANT_ALL: resume values are normalized to it */
 
   MLuaValue ErrorValue; /* Error message if dead with error */
 } MLuaThread;

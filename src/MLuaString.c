@@ -339,7 +339,7 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
    */
 
   if (!str && len != 0) {
-    L->ErrorMsg = "invalid string buffer";
+    L->ErrorMsg = MLUA_E(38, "invalid string buffer");
     return MLUA_NIL;
   }
 
@@ -349,14 +349,14 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
   }
 
   if (len > (Size)MLUA_STR_LEN_MASK) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return MLUA_NIL;
   }
 
   /* Initialize string table if needed */
   if (L->StringTableCap == 0) {
     if (!MLuaStringTableInit(L)) {
-      L->ErrorMsg = "out of memory";
+      L->ErrorMsg = MLUA_E(4, "out of memory");
       return MLUA_NIL;
     }
   }
@@ -375,7 +375,7 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
   headerSize = sizeof(MLuaStringHeader);
   if (!MLuaSizeAdd(headerSize, len, &totalDataSize) ||
       !MLuaSizeAdd(totalDataSize, 1, &totalDataSize)) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return MLUA_NIL;
   }
 
@@ -383,7 +383,7 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
   if (!gch) {
     /* Callers propagate the nil sentinel; without ErrorMsg it would pass
      * VM_CHECK_NIL and flow onward as an ordinary nil value. */
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
 
@@ -401,7 +401,7 @@ MLuaValue MLuaStringNew(MLuaState *L, const char *str, Size len) {
    * failed insert (heap AND table full) must raise: returning the string
    * un-interned would silently break pointer equality (==, table keys). */
   if (!StringTableInsert(L, result, existing)) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
 
@@ -412,7 +412,7 @@ char *MLuaStringBuilderBegin(MLuaState *L, MLuaStringBuilder *builder,
                              Size len) {
   Size payload;
   if (!builder || len > (Size)MLUA_STR_LEN_MASK) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return NULL;
   }
   builder->Object = NULL;
@@ -422,17 +422,17 @@ char *MLuaStringBuilderBegin(MLuaState *L, MLuaStringBuilder *builder,
     return builder->Data;
   }
   if (L->StringTableCap == 0 && !MLuaStringTableInit(L)) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return NULL;
   }
   if (!MLuaSizeAdd(sizeof(MLuaStringHeader), len, &payload) ||
       !MLuaSizeAdd(payload, 1, &payload)) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return NULL;
   }
   builder->Object = MLuaAllocObjectNC(L, OBJTYPE_STRING, payload);
   if (!builder->Object) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return NULL;
   }
   builder->Data = (char *)MLUA_STRDATA(MLUA_STRHEADER(builder->Object));
@@ -446,7 +446,7 @@ MLuaValue MLuaStringBuilderFinishHashed(MLuaState *L,
   MLuaValue result;
   MLuaValue *slot;
   if (!builder || !builder->Data) {
-    L->ErrorMsg = "invalid string builder";
+    L->ErrorMsg = MLUA_E(40, "invalid string builder");
     return MLUA_NIL;
   }
   if (!builder->Object) {
@@ -463,7 +463,7 @@ MLuaValue MLuaStringBuilderFinishHashed(MLuaState *L,
     return *slot;
   }
   if (!StringTableInsert(L, result, slot)) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
   return result;
@@ -474,7 +474,7 @@ MLuaValue MLuaStringBuilderFinish(MLuaState *L,
   Bool ascii;
   U32 hash;
   if (!builder || !builder->Data) {
-    L->ErrorMsg = "invalid string builder";
+    L->ErrorMsg = MLUA_E(40, "invalid string builder");
     return MLUA_NIL;
   }
   if (!builder->Object) {
@@ -646,7 +646,7 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
   MLuaValue *slot;
 
   if (count < 0 || (count > 0 && !vals)) {
-    L->ErrorMsg = "invalid string vector";
+    L->ErrorMsg = MLUA_E(41, "invalid string vector");
     return MLUA_NIL;
   }
 
@@ -654,14 +654,14 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
     Size partLen = MLuaStringLen(vals[i]);
 #if MLUA_PTR_SIZE == 4
     if (partLen > (Size)MLUA_STR_LEN_MASK - totalLen) {
-      L->ErrorMsg = "string too long";
+      L->ErrorMsg = MLUA_E(39, "string too long");
       return MLUA_NIL;
     }
 #endif
     totalLen += partLen;
   }
   if (totalLen > (Size)MLUA_STR_LEN_MASK) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return MLUA_NIL;
   }
 
@@ -690,21 +690,21 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
    * so the operand pointers stay valid throughout.
    */
   if (totalLen > (Size)MLUA_STR_LEN_MASK) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return MLUA_NIL;
   }
   if (L->StringTableCap == 0 && !MLuaStringTableInit(L)) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
   if (!MLuaSizeAdd(sizeof(MLuaStringHeader), totalLen, &payload) ||
       !MLuaSizeAdd(payload, 1, &payload)) {
-    L->ErrorMsg = "string too long";
+    L->ErrorMsg = MLUA_E(39, "string too long");
     return MLUA_NIL;
   }
   gch = MLuaAllocObjectNC(L, OBJTYPE_STRING, payload);
   if (!gch) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
   sh = MLUA_STRHEADER(gch);
@@ -758,7 +758,7 @@ MLuaValue MLuaStringConcatMany(MLuaState *L, const MLuaValue *vals, int count) {
     return *slot;
   }
   if (!StringTableInsert(L, result, slot)) {
-    L->ErrorMsg = "out of memory";
+    L->ErrorMsg = MLUA_E(4, "out of memory");
     return MLUA_NIL;
   }
   return result;

@@ -58,29 +58,32 @@ TEST(Create_Sized) {
   ASSERT_EQ(MLuaTableLen(tbl), 0);
 }
 
-TEST(Create_SmallHintsUseInlineStorage) {
+TEST(Create_HintsSizeExternalParts) {
   MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
-  MLuaGCHeader *gch;
   MLuaTableHeader *th;
   ASSERT_NE(L, NULL);
 
-  MLuaValue arrayTbl = MLuaTableNewSized(L, 3, 0);
-  gch = (MLuaGCHeader *)GetPtr(arrayTbl);
-  th = MLUA_TABLEHEADER(gch);
-  ASSERT(MLuaTableArrayIsInline(th));
-  ASSERT(!MLuaTableHashIsInline(th));
+  /* No hints: no part buffers at all (an empty table is header-only) */
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(MLuaTableNew(L)));
+  ASSERT_EQ(th->Array, NULL);
+  ASSERT_EQ(th->Nodes, NULL);
+  ASSERT_EQ(MLuaTableArrayCap(th), 0);
+  ASSERT_EQ(MLuaTableNodeCap(th), 0);
 
-  MLuaValue hashTbl = MLuaTableNewSized(L, 0, 1);
-  gch = (MLuaGCHeader *)GetPtr(hashTbl);
-  th = MLUA_TABLEHEADER(gch);
-  ASSERT(!MLuaTableArrayIsInline(th));
-  ASSERT(MLuaTableHashIsInline(th));
+  /* An array hint allocates at least that many slots */
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(MLuaTableNewSized(L, 3, 0)));
+  ASSERT(MLuaTableArrayCap(th) >= 3);
+  ASSERT_EQ(th->Nodes, NULL);
 
-  MLuaValue mixedTbl = MLuaTableNewSized(L, 3, 1);
-  gch = (MLuaGCHeader *)GetPtr(mixedTbl);
-  th = MLUA_TABLEHEADER(gch);
-  ASSERT(MLuaTableArrayIsInline(th));
-  ASSERT(MLuaTableHashIsInline(th));
+  /* Small hash parts may fill completely: one or two fields, as many nodes */
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(MLuaTableNewSized(L, 0, 1)));
+  ASSERT_EQ(th->Array, NULL);
+  ASSERT_EQ(MLuaTableNodeCap(th), 1);
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(MLuaTableNewSized(L, 0, 2)));
+  ASSERT_EQ(MLuaTableNodeCap(th), 2);
+  /* Larger ones keep a 75% load factor */
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(MLuaTableNewSized(L, 0, 13)));
+  ASSERT_EQ(MLuaTableNodeCap(th), 32);
 }
 
 /* ========================================================================== */
@@ -112,24 +115,25 @@ TEST(Array_Sequential) {
   ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, MakeInt(2))), 20);
 }
 
-TEST(Array_PromotesAfterInlineCapacity) {
+TEST(Array_GrowthPreservesValues) {
   MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
-  MLuaGCHeader *gch;
   MLuaTableHeader *th;
+  Size i;
   ASSERT_NE(L, NULL);
 
   MLuaValue tbl = MLuaTableNew(L);
-  ASSERT(MLuaTableSet(L, tbl, MakeInt(1), MakeInt(10)));
-  ASSERT(MLuaTableSet(L, tbl, MakeInt(2), MakeInt(20)));
-  ASSERT(MLuaTableSet(L, tbl, MakeInt(3), MakeInt(30)));
-  gch = (MLuaGCHeader *)GetPtr(tbl);
-  th = MLUA_TABLEHEADER(gch);
-  ASSERT(MLuaTableArrayIsInline(th));
-
-  ASSERT(MLuaTableSet(L, tbl, MakeInt(4), MakeInt(40)));
-  ASSERT(!MLuaTableArrayIsInline(th));
-  ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, MakeInt(1))), 10);
-  ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, MakeInt(4))), 40);
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
+  for (i = 1; i <= 100; i++) {
+    ASSERT(MLuaTableSet(L, tbl, MakeInt((I32)i), MakeInt((I32)(i * 10))));
+    ASSERT(MLuaTableArrayCap(th) >= i);
+  }
+  for (i = 1; i <= 100; i++) {
+    ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, MakeInt((I32)i))), (I32)(i * 10));
+  }
+  /* Every slot past the length is nil (the collector relies on it) */
+  for (i = 100; i < MLuaTableArrayCap(th); i++) {
+    ASSERT(IsNil(th->Array[i]));
+  }
 }
 
 TEST(Array_Append) {
@@ -202,27 +206,33 @@ TEST(Hash_Multiple) {
   ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, k3)), 3);
 }
 
-TEST(Hash_PromotesAfterInlineCapacity) {
+TEST(Hash_SmallPartsFillBeforeGrowing) {
   MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
-  MLuaGCHeader *gch;
   MLuaTableHeader *th;
   MLuaValue tbl;
   MLuaValue k1;
   MLuaValue k2;
+  MLuaValue k3;
   ASSERT_NE(L, NULL);
 
   tbl = MLuaTableNew(L);
   k1 = MLuaStringNew(L, "one", 3);
   k2 = MLuaStringNew(L, "two", 3);
+  k3 = MLuaStringNew(L, "three", 5);
+  th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(tbl));
   ASSERT(MLuaTableSet(L, tbl, k1, MakeInt(1)));
-  gch = (MLuaGCHeader *)GetPtr(tbl);
-  th = MLUA_TABLEHEADER(gch);
-  ASSERT(MLuaTableHashIsInline(th));
-
+  ASSERT_EQ(MLuaTableNodeCap(th), 1);
   ASSERT(MLuaTableSet(L, tbl, k2, MakeInt(2)));
-  ASSERT(!MLuaTableHashIsInline(th));
+  ASSERT_EQ(MLuaTableNodeCap(th), 2);
+  ASSERT(MLuaTableSet(L, tbl, k3, MakeInt(3)));
+  ASSERT_EQ(MLuaTableNodeCap(th), 4);
   ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, k1)), 1);
   ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, k2)), 2);
+  ASSERT_EQ(GetInt(MLuaTableGet(L, tbl, k3)), 3);
+  /* A miss in a completely full part terminates (bounded probe) */
+  ASSERT(MLuaTableSet(L, tbl, MLuaStringNew(L, "four", 4), MakeInt(4)));
+  ASSERT_EQ(MLuaTableNodeCap(th), 4);
+  ASSERT(IsNil(MLuaTableGet(L, tbl, MLuaStringNew(L, "absent", 6))));
 }
 
 TEST(Hash_Delete) {
@@ -376,19 +386,19 @@ int main(void) {
   printf("Creation:\n");
   RUN_TEST(Create_Empty);
   RUN_TEST(Create_Sized);
-  RUN_TEST(Create_SmallHintsUseInlineStorage);
+  RUN_TEST(Create_HintsSizeExternalParts);
 
   printf("\nArray Part:\n");
   RUN_TEST(Array_SetGet);
   RUN_TEST(Array_Sequential);
-  RUN_TEST(Array_PromotesAfterInlineCapacity);
+  RUN_TEST(Array_GrowthPreservesValues);
   RUN_TEST(Array_Append);
   RUN_TEST(Array_NoHoles);
 
   printf("\nHash Part:\n");
   RUN_TEST(Hash_StringKey);
   RUN_TEST(Hash_Multiple);
-  RUN_TEST(Hash_PromotesAfterInlineCapacity);
+  RUN_TEST(Hash_SmallPartsFillBeforeGrowing);
   RUN_TEST(Hash_Delete);
 
   printf("\nForward Delegation:\n");

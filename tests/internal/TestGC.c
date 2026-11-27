@@ -9,6 +9,7 @@
 #include "MLuaString.h"
 #include "MLuaTable.h"
 #include <stdio.h>
+#include <stdlib.h>
 
 static int TestsPassed = 0;
 static int TestsFailed = 0;
@@ -102,10 +103,31 @@ TEST(GCThreshold_Pacing) {
 
 #if MLUA_GC_HEADROOM_DIV
   {
-    /* Roomy regime: tiny live set -> allowance is free/DIV, above both
-     * the live-growth percentage and the growth floor */
+    /* Roomy regime: tiny live set -> allowance is free/DIV, but capped
+     * at MLUA_GC_HEADROOM_MAX_PERCENT of live (at least
+     * MLUA_GC_HEADROOM_MIN), and never below the live-growth term */
     Size used = heap / 64;
-    Size expect = used + (heap - used) / MLUA_GC_HEADROOM_DIV;
+    Size room = (heap - used) / MLUA_GC_HEADROOM_DIV;
+    Size growth = (used * MLUA_DEFAULT_GC_THRESHOLD_PERCENT) / 100;
+    Size expect;
+#if MLUA_GC_HEADROOM_MAX_PERCENT
+    {
+      Size cap = (used * MLUA_GC_HEADROOM_MAX_PERCENT) / 100;
+      if (cap < MLUA_GC_HEADROOM_MIN) {
+        cap = MLUA_GC_HEADROOM_MIN;
+      }
+      if (room > cap) {
+        room = cap;
+      }
+    }
+#endif
+    if (growth < MLUA_GC_GROWTH_FLOOR) {
+      growth = MLUA_GC_GROWTH_FLOOR;
+    }
+    if (growth < room) {
+      growth = room;
+    }
+    expect = used + growth;
     if (expect > heap - reserve) {
       expect = heap - reserve;
     }
@@ -256,7 +278,7 @@ TEST(GCCollect_ReferencedByGCRef) {
 /* Header Layout Tests                                                        */
 /* ========================================================================== */
 
-/* Walk the heap by CachedSize verifying the invariants the header-packing
+/* Walk the heap by span verifying the invariants the header-packing
  * knob (MLUA_GC_HEADER_ALIGN) relies on: every object address and span is
  * MLUA_ALIGNMENT-aligned and carries a plausible type. */
 static int WalkHeap(MLuaState *L) {
@@ -265,7 +287,7 @@ static int WalkHeap(MLuaState *L) {
   int objects = 0;
   while (scan < heapEnd) {
     MLuaGCHeader *obj = (MLuaGCHeader *)scan;
-    Size objSize = obj->CachedSize;
+    Size objSize = MLUA_OBJSPAN(obj);
     U8 type = MLUA_OBJTYPE(obj);
     if ((UPtr)scan % MLUA_ALIGNMENT != 0 || objSize == 0 ||
         objSize % MLUA_ALIGNMENT != 0 || objSize > L->HeapSize ||
@@ -445,6 +467,105 @@ TEST(GCCollect_InternShrinkIsSingleCycle) {
 /* Main                                                                       */
 /* ========================================================================== */
 
+static void *VectorAlloc(MLuaState *L, void *ctx, Size size) {
+  (void)L;
+  (void)ctx;
+  return malloc(size);
+}
+
+static void VectorFree(MLuaState *L, void *ctx, void *ptr) {
+  (void)L;
+  (void)ctx;
+  free(ptr);
+}
+
+TEST(GCCollect_DeletedIdentityKeys) {
+  int mode;
+  for (mode = 0; mode < 2; mode++) {
+    MLuaState *L = mode ? MLuaNewVectorState(NULL, VectorAlloc, VectorFree)
+                        : MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+    MLuaGCRef table, first, second;
+    MLuaMemoryStats before, after;
+    MLuaValue key, value;
+    MLuaTableHeader *th;
+    Size i, occupied, cleared = 0;
+    ASSERT_NE(L, NULL);
+    MLuaPushGCRef(L, &table, MLuaTableNew(L));
+    for (i = 0; i < 12; i++) {
+      key = MLuaTableNewSized(L, 32, 0);
+      ASSERT(!IsNil(key));
+      ASSERT(MLuaTableSet(L, key, MakeInt(1), key)); /* dead cycle */
+      ASSERT(MLuaTableSet(L, table.Value, key, MakeInt((I32)i)));
+    }
+    key = MLuaTableNext(L, table.Value, MLUA_NIL, &value);
+    MLuaPushGCRef(L, &first, key);
+    key = MLuaTableNext(L, table.Value, first.Value, &value);
+    MLuaPushGCRef(L, &second, key);
+    /* Keep two continuation keys rooted; drop all the other key graphs. */
+    key = MLUA_NIL;
+    while (!IsNil(key = MLuaTableNext(L, table.Value, key, &value))) {
+      if (key != second.Value) {
+        ASSERT(MLuaTableSet(L, table.Value, key, MLUA_NIL));
+      }
+    }
+    MLuaGetMemoryStats(L, &before);
+    th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(table.Value));
+    occupied = MLuaTableNodeCount(th);
+    MLuaGCCollect(L);
+    MLuaGetMemoryStats(L, &after);
+    ASSERT_EQ(before.ObjectCount[OBJTYPE_TABLE] - after.ObjectCount[OBJTYPE_TABLE], 10);
+    th = MLUA_TABLEHEADER((MLuaGCHeader *)GetPtr(table.Value));
+    ASSERT_EQ(MLuaTableNodeCount(th), occupied);
+    for (i = 0; i < MLuaTableNodeCap(th); i++) {
+      MLuaTableNode *n = &MLuaTableNodeData(th)[i];
+      if (IsNil(n->Key) && !IsNil(n->Value)) cleared++;
+    }
+    ASSERT_EQ(cleared, 10);
+    /* A deleted but rooted key remains a valid continuation across GC. */
+    ASSERT_EQ(MLuaTableNext(L, table.Value, first.Value, &value), second.Value);
+    ASSERT(MLuaTableSet(L, table.Value, second.Value, MakeInt(42)));
+    ASSERT_EQ(MLuaGetIntVal(MLuaTableGet(L, table.Value, second.Value)), 42);
+    /* Repeated insert/delete/sweep cycles must reuse occupied slots. */
+    for (i = 0; i < 40; i++) {
+      key = MLuaTableNew(L);
+      ASSERT(MLuaTableSet(L, table.Value, key, MLUA_TRUE));
+      ASSERT(MLuaTableSet(L, table.Value, key, MLUA_NIL));
+      MLuaGCCollect(L);
+      ASSERT_EQ(MLuaGetIntVal(MLuaTableGet(L, table.Value, second.Value)), 42);
+    }
+    MLuaPopGCRef(L, &second);
+    MLuaPopGCRef(L, &first);
+    MLuaPopGCRef(L, &table);
+    MLuaFreeState(L);
+  }
+}
+
+TEST(GCCollect_DeletedValueKeysRemainContinuations) {
+  MLuaState *L = MLuaStateInit(TestHeap, TEST_HEAP_SIZE);
+  MLuaGCRef table;
+  MLuaValue first, next, value;
+  ASSERT_NE(L, NULL);
+  MLuaPushGCRef(L, &table, MLuaTableNew(L));
+  ASSERT(MLuaTableSet(L, table.Value,
+                     MLuaStringNew(L, "first-long-key", 14), MLUA_TRUE));
+  ASSERT(MLuaTableSet(L, table.Value,
+                     MLuaStringNew(L, "second-long-key", 15), MLUA_FALSE));
+  first = MLuaTableNext(L, table.Value, MLUA_NIL, &value);
+  /* Keep only a native copy of its bytes, then recreate the deleted key. */
+  {
+    char bytes[32];
+    Size len = MLuaStringLen(first);
+    MemCpy(bytes, MLuaStringData(first), len);
+    ASSERT(MLuaTableSet(L, table.Value, first, MLUA_NIL));
+    MLuaGCCollect(L);
+    first = MLuaStringNew(L, bytes, len);
+    next = MLuaTableNext(L, table.Value, first, &value);
+    ASSERT(!IsNil(next));
+    ASSERT(IsNil(MLuaTableNext(L, table.Value, next, &value)));
+  }
+  MLuaPopGCRef(L, &table);
+}
+
 int main(void) {
   printf("MicroLua GC Tests\n");
   printf("=================\n\n");
@@ -465,6 +586,8 @@ int main(void) {
   RUN_TEST(GCCollect_ReferencedOnStack);
   RUN_TEST(GCCollect_ReferencedByGCRef);
   RUN_TEST(GCCollect_PointerKeysSurviveCompaction);
+  RUN_TEST(GCCollect_DeletedIdentityKeys);
+  RUN_TEST(GCCollect_DeletedValueKeysRemainContinuations);
   RUN_TEST(GCCollect_InternShrinkIsSingleCycle);
 
   printf("\nMarking:\n");
